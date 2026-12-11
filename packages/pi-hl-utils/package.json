@@ -27,13 +27,13 @@
     "check": "tsc --noEmit && vitest --run"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.6.0",
-    "@earendil-works/pi-coding-agent": "^1.6.0",
-    "@earendil-works/pi-tui": "^1.6.0",
-    "@types/node": "^26.6.6",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "@types/node": "^26.6.11",
     "typebox": "^1.4.3",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

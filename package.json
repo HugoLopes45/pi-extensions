@@ -8,11 +8,11 @@
     "version-packages": "changeset version && oxfmt"
   },
   "devDependencies": {
-    "@changesets/cli": "^3.0.3",
-    "@types/node": "^26.6.6",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
-    "oxlint-tsgolint": "7.0.2008"
+    "@changesets/cli": "^3.1.0",
+    "@types/node": "^26.6.11",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2009"
   },
   "packageManager": "pnpm@12.18.0"
 }
