@@ -37,7 +37,7 @@ interface HarnessOptions {
   systemPrompt?: string;
   /** Render Pi's default structured prompt, which carries tool rules, instead of a custom one. */
   defaultSystemPrompt?: boolean;
-  modelId?: "claude-sonnet-4-5" | "claude-opus-5-5";
+  modelId?: "claude-sonnet-4-6" | "claude-opus-5-5";
   additionalExtensionPaths?: string[];
 }
 
@@ -59,7 +59,7 @@ export async function createSdkHarness(
     retry: { enabled: false },
   };
   const settings = options.settings ?? SettingsManager.inMemory(document);
-  const baseModel = getBuiltinModel("anthropic", options.modelId ?? "claude-sonnet-4-5");
+  const baseModel = getBuiltinModel("anthropic", options.modelId ?? "claude-sonnet-4-6");
   const model = {
     ...baseModel,
     contextWindow: options.contextWindow ?? 200_000,
