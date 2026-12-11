@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/HugoLopes45/pi-extensions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HugoLopes45/pi-extensions/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pi-hl-dap)](https://www.npmjs.com/package/pi-hl-dap)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Pi package](https://img.shields.io/badge/pi.dev-package-blue)](https://pi.dev/packages/pi-hl-dap)
+[![Node.js](https://img.shields.io/node/v/pi-hl-dap)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/npm/l/pi-hl-dap)](LICENSE)
 
 **Launch and inspect a configured [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) session from [Pi](https://pi.dev).**
 
@@ -21,7 +23,7 @@ Configure an adapter and a launch profile before asking Pi to debug a program.
 
 ## Quick start
 
-You need macOS or Linux, Node.js 22.19 or later, Pi 1.5.2 or later, and a user-managed Debug Adapter executable. This release candidate is verified on macOS arm64 and Linux arm64 with Pi 1.5.2. Windows is unsupported.
+You need macOS or Linux, Node.js 22.19 or later, Pi 1.5.2 or later, and a user-managed Debug Adapter executable. It is verified on macOS arm64 and Linux arm64 with Pi 1.5.2. Windows is unsupported.
 
 1. Install the package with the command above.
 2. Add an adapter and a launch profile under `hlDap` in Pi settings, as shown in [Settings](#settings).
