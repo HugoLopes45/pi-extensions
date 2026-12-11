@@ -9,17 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  PI_PACKAGES: >-
-    @earendil-works/chord
-    @earendil-works/pi-agent-core
-    @earendil-works/pi-ai
-    @earendil-works/pi-codemode
-    @earendil-works/pi-coding-agent
-    @earendil-works/pi-mcp
-    @earendil-works/pi-telemetry
-    @earendil-works/pi-tui
-
 concurrency:
   group: ci-${{ github.ref }}
   # A run on main can publish, so only pull request runs are cancelled.
@@ -48,6 +37,16 @@ jobs:
       - name: Prepare pinned DAP integration fixture
         run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
       - run: pnpm run verify
+      - name: Check the README extension table
+        run: |
+          for manifest in packages/*/package.json; do
+            if [ "$(jq -r '.private // false' "$manifest")" = true ]; then continue; fi
+            package=$(jq -r .name "$manifest")
+            if ! grep -F "| [$package](packages/$package#readme)" README.md | grep -F "\`pi install npm:$package\`" > /dev/null; then
+              echo "README.md needs an Extensions row for $package with \`pi install npm:$package\`." >&2
+              exit 1
+            fi
+          done
 
   # Each package declares its oldest supported Pi in engines.pi. It is checked on that version and on the latest.
   pi-versions:
@@ -83,11 +82,23 @@ jobs:
       - run: corepack enable pnpm
       # Pi's packages depend on each other with caret ranges, so each one is pinned to match a real install.
       - name: Pin Pi ${{ matrix.pi }}
+        # Explicit bash adds pipefail, so a failed registry lookup fails the step.
+        shell: bash
         run: |
-          echo "overrides:" >> pnpm-workspace.yaml
-          for package in $PI_PACKAGES; do
+          # A Pi release is pi-coding-agent and the @earendil-works packages it depends on, transitively.
+          packages=@earendil-works/pi-coding-agent
+          while :; do
+            found=$packages
+            for package in $packages; do
+              dependencies=$(npm view "$package@$PI_VERSION" dependencies --json | jq --raw-output '(if type == "array" then .[0] else . end) | keys[] | select(startswith("@earendil-works/"))')
+              found=$(printf '%s\n' "$found" "$dependencies" | awk NF | sort -u)
+            done
+            [ "$found" = "$packages" ] && break
+            packages=$found
+          done
+          for package in $packages; do
             version=$(npm view "$package@$PI_VERSION" version)
-            echo "  \"$package\": \"$version\"" >> pnpm-workspace.yaml
+            yq --inplace ".overrides[\"$package\"] = \"$version\"" pnpm-workspace.yaml
           done
           pnpm install --no-frozen-lockfile --ignore-scripts
         env:

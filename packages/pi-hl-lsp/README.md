@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/HugoLopes45/pi-extensions/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HugoLopes45/pi-extensions/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pi-hl-lsp)](https://www.npmjs.com/package/pi-hl-lsp)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Pi package](https://img.shields.io/badge/pi.dev-package-blue)](https://pi.dev/packages/pi-hl-lsp)
+[![Node.js](https://img.shields.io/node/v/pi-hl-lsp)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/npm/l/pi-hl-lsp)](LICENSE)
 
 **Ask Pi to find definitions, inspect diagnostics, and apply edits from your project's language server.**
 
