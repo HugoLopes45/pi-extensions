@@ -2,6 +2,12 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 0.1.6
+
+### Patch Changes
+
+- Keep the Onlooker Session when the observed system prompt or tools change, such as after a model switch on Pi 1.9.1, and send the new setup in the next update instead of reseeding.
+
 ## 0.1.5
 
 ### Patch Changes
