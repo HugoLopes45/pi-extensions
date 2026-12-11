@@ -619,6 +619,10 @@ it("reports a clean file from a server that publishes an empty list after an emp
   const { instance, file } = await controller("pull-empty-publish-clean", true, true, {
     timeoutMs: 5000,
   });
+  // Server start-up varies by runner, so it happens before the timed query.
+  const other = join(file, "..", "other.ts");
+  await writeFile(other, "const other = 1;\n");
+  await instance.query("diagnostics", other);
   const started = performance.now();
   expect(await instance.query("diagnostics", file)).toMatchObject({
     outcome: "completed",
