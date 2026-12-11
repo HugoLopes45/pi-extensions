@@ -147,7 +147,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
   await loader.reload();
   expect(loader.getExtensions().errors).toEqual([]);
 
-  const model = getBuiltinModel("anthropic", "claude-sonnet-4-5");
+  const model = getBuiltinModel("anthropic", "claude-sonnet-4-6");
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsStore: new InMemoryModelsStore(),

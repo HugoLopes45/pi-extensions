@@ -125,7 +125,7 @@ async function createExtensionHarness(
   expect(extensions.errors).toEqual([]);
   expect(extensions.extensions).toHaveLength(1);
 
-  const model = getBuiltinModel("anthropic", "claude-sonnet-4-5");
+  const model = getBuiltinModel("anthropic", "claude-sonnet-4-6");
   const session = (
     await createAgentSession({
       cwd,

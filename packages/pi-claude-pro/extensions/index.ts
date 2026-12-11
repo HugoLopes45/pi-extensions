@@ -268,6 +268,8 @@ export default function claudePro(pi: ExtensionAPI): void {
 
   pi.on("after_provider_response", async (event, current) => {
     ctx = current;
+    // The provider's fetch already read error replies, with a usage lookup the headers lack.
+    if (event.status >= 400) return;
     const limits = parseLimitHeaders(event.headers, event.status);
     if (!limits || (await access(current)).kind !== "subscription") return;
     showLimits(limits);
