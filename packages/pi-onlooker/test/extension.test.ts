@@ -217,6 +217,102 @@ async function observedPair(codemodeMode: CodemodeMode) {
 const codemodeDescription = (runtime: AgentSessionRuntime) =>
   runtime.session.agent.state.tools.find((tool) => tool.name === "codemode")?.description;
 
+const askTool = {
+  name: "onlooker_ask",
+  description:
+    "Ask the Onlooker, a second model that reviews your work, for analysis or a second opinion. Waits for its answer. It reads files but cannot edit them or run commands.",
+  parameters: {
+    additionalProperties: false,
+    properties: { message: { minLength: 1, type: "string" } },
+    required: ["message"],
+    type: "object",
+  },
+};
+// `only` lists the full script declaration of each hidden tool.
+const askSample = `${askTool.description}\n\ncodemode tool declaration:\n\`\`\`ts\ndeclare const tools: { onlooker_ask(args: {\n  // @minLength 1\n  message: string;\n}): Promise<string>; };\n\`\`\``;
+
+/**
+ * onlooker_ask as Pi declares it: with codemode `on` before Pi 1.9, a script-callable text tool's
+ * description ends with what a call resolves to, as it does for the built-in `edit`.
+ */
+function declaredAsk(request: Context) {
+  const edit = request.tools?.find((tool) => tool.name === "edit")?.description;
+  return edit?.endsWith("`tools.edit(args)` resolves to a string.")
+    ? {
+        ...askTool,
+        description: `${askTool.description}\n\nCodemode: \`tools.onlooker_ask(args)\` resolves to a string.`,
+      }
+    : askTool;
+}
+
+/** A disabled run's first main request and system message, with onlooker_ask added the way Pi adds it. */
+function withAsk(codemodeMode: CodemodeMode, request: Context, system: SystemMessage) {
+  const ask = declaredAsk(request);
+  const toolsAdded = system.toolsAdded ?? [];
+  if (codemodeMode !== "only") {
+    return {
+      request: { ...request, tools: [...(request.tools ?? []), ask] },
+      system: { ...system, toolsAdded: [...toolsAdded, ask] },
+    };
+  }
+  // Pi 1.9 lists hidden tools in a `codemode` system prompt section, before in the codemode description.
+  if (request.systemPrompt?.includes("</codemode>")) {
+    const listed = `\n### \`onlooker_ask\`\n${askSample}\n\n</codemode>`;
+    const codemode = system.sections?.codemode?.replace("</codemode>", listed);
+    return {
+      request: { ...request, systemPrompt: request.systemPrompt.replace("</codemode>", listed) },
+      system: {
+        ...system,
+        sections: { ...system.sections, codemode },
+        toolsAdded: [...toolsAdded, ask],
+      },
+    };
+  }
+  const scriptedAsk = stringContaining(`### \`onlooker_ask\`\n${askSample}`);
+  const withScriptedAsk = (tools: NonNullable<Context["tools"]> = []) =>
+    tools.map((tool) => (tool.name === "codemode" ? { ...tool, description: scriptedAsk } : tool));
+  return {
+    request: { ...request, tools: withScriptedAsk(request.tools) },
+    system: { ...system, toolsAdded: [...withScriptedAsk(toolsAdded), ask] },
+  };
+}
+
+/** The disabled run's follow-up tools, state and system delta, as Pi gives them once onlooker_ask is withdrawn. */
+function withoutAsk(
+  codemodeMode: CodemodeMode,
+  followUp: Context | undefined,
+  disabled: AgentSessionRuntime,
+) {
+  const state = sessionState(disabled);
+  const delta = { role: "system", content: "", timestamp: anyInstance(Number) };
+  if (codemodeMode !== "only")
+    return { followUp: {}, state, delta: { ...delta, toolsRemoved: [{ name: "onlooker_ask" }] } };
+  if (followUp?.systemPrompt?.includes("</codemode>")) {
+    // Pi 1.9 restores the disabled `codemode` section.
+    const codemode = sessionTranscript(disabled).find(isSystem)?.sections?.codemode;
+    return {
+      followUp: {},
+      state,
+      delta: { ...delta, sections: { codemode }, toolsRemoved: [{ name: "onlooker_ask" }] },
+    };
+  }
+  // Before Pi 1.9, withdrawing onlooker_ask changes the codemode description, so Pi redeclares codemode
+  // after the other declared tools.
+  const codemodeLast = <T extends { name: string }>(tools: T[] = []) => [
+    ...tools.filter((tool) => tool.name !== "codemode"),
+    ...tools.filter((tool) => tool.name === "codemode"),
+  ];
+  return {
+    followUp: { tools: codemodeLast(followUp?.tools) },
+    state: { ...state, tools: codemodeLast(state.tools) },
+    delta: {
+      ...delta,
+      toolsAdded: state.tools.filter((tool) => tool.name === "codemode"),
+      toolsRemoved: [{ name: "codemode" }, { name: "onlooker_ask" }],
+    },
+  };
+}
+
 it.each(codemodeModes)(
   "adds only onlooker_ask to the exact main inputs when enabled (built-in codemode: %s)",
   async (codemodeMode) => {
@@ -225,47 +321,12 @@ it.each(codemodeModes)(
     expect(mainRequests).toHaveLength(2);
     const disabledRequest = mainRequests[0];
     if (!disabledRequest) throw new Error("Missing disabled request");
-    const askTool = {
-      name: "onlooker_ask",
-      description:
-        "Ask the Onlooker, a second model that reviews your work, for analysis or a second opinion. Waits for its answer. It reads files but cannot edit them or run commands.",
-      parameters: {
-        additionalProperties: false,
-        properties: { message: { minLength: 1, type: "string" } },
-        required: ["message"],
-        type: "object",
-      },
-    };
-    // Built-in codemode says how scripts call the tools they can reach.
-    const askCall = `${askTool.description}\n\nCodemode: \`tools.onlooker_ask(args)\` resolves to a string.`;
-    // `only` lists the full script declaration in the codemode description.
-    const askSample = `${askTool.description}\n\ncodemode tool declaration:\n\`\`\`ts\ndeclare const tools: { onlooker_ask(args: {\n  // @minLength 1\n  message: string;\n}): Promise<string>; };\n\`\`\``;
-    const declaredAsk = codemodeMode === "on" ? { ...askTool, description: askCall } : askTool;
-    // `only` hides direct declarations and lists them in the codemode description instead.
-    const scriptedAsk = stringContaining(`### \`onlooker_ask\`\n${askSample}`);
-    const withScriptedAsk = (tools: NonNullable<Context["tools"]> = []) =>
-      tools.map((tool) =>
-        codemodeMode === "only" && tool.name === "codemode"
-          ? { ...tool, description: scriptedAsk }
-          : tool,
-      );
-    expect(mainRequests[1]).toEqual({
-      ...disabledRequest,
-      tools:
-        codemodeMode === "only"
-          ? withScriptedAsk(disabledRequest.tools)
-          : [...(disabledRequest.tools ?? []), declaredAsk],
-    });
     const disabledTranscript = sessionTranscript(disabled);
     const [disabledSystem] = disabledTranscript;
     if (disabledSystem?.role !== "system") throw new Error("Missing initial system message");
-    expect(sessionTranscript(enabled)).toEqual([
-      {
-        ...disabledSystem,
-        toolsAdded: [...withScriptedAsk(disabledSystem.toolsAdded), declaredAsk],
-      },
-      ...disabledTranscript.slice(1),
-    ]);
+    const expected = withAsk(codemodeMode, disabledRequest, disabledSystem);
+    expect(mainRequests[1]).toEqual(expected.request);
+    expect(sessionTranscript(enabled)).toEqual([expected.system, ...disabledTranscript.slice(1)]);
     expect(codemodeDescription(enabled) === undefined).toBe(codemodeMode === "none");
     // Annotations are reported to permission extensions only; the exact provider-facing
     // declarations above are unchanged. onlooker_ask only consults; onlooker_report records findings.
@@ -295,45 +356,15 @@ it.each(codemodeModes)(
     expect(mainRequests).toHaveLength(4);
     // Pi 0.99 declares the removed tool with an appended delta instead of rewriting the prefix.
     const [disabledFollowUp, enabledFollowUp] = mainRequests.slice(2);
-    // Under `only`, withdrawing onlooker_ask changes the codemode listing, so Pi redeclares codemode
-    // after the other declared tools.
-    const codemodeLast = (tools: NonNullable<Context["tools"]> = []) => [
-      ...tools.filter((tool) => tool.name !== "codemode"),
-      ...tools.filter((tool) => tool.name === "codemode"),
-    ];
+    const expected = withoutAsk(codemodeMode, disabledFollowUp, disabled);
     expect({ ...enabledFollowUp, messages: conversation(enabledFollowUp?.messages) }).toEqual({
       ...disabledFollowUp,
       messages: conversation(disabledFollowUp?.messages),
-      ...(codemodeMode === "only" && { tools: codemodeLast(disabledFollowUp?.tools) }),
+      ...expected.followUp,
     });
-    const disabledState = sessionState(disabled);
-    const disabledCodemode = disabledState.tools.find((tool) => tool.name === "codemode");
-    // Under `only`, withdrawing onlooker_ask changes the codemode listing, so Pi redeclares codemode last.
-    expect(sessionState(enabled)).toEqual(
-      codemodeMode === "only"
-        ? {
-            ...disabledState,
-            tools: [
-              ...disabledState.tools.filter((tool) => tool !== disabledCodemode),
-              disabledCodemode,
-            ],
-          }
-        : disabledState,
-    );
+    expect(sessionState(enabled)).toEqual(expected.state);
     expect(sessionTranscript(disabled).filter(isSystem)).toHaveLength(1);
-    expect(sessionTranscript(enabled).filter(isSystem).slice(1)).toEqual([
-      {
-        role: "system",
-        content: "",
-        timestamp: anyInstance(Number),
-        ...(codemodeMode === "only"
-          ? {
-              toolsAdded: [disabledCodemode],
-              toolsRemoved: [{ name: "codemode" }, { name: "onlooker_ask" }],
-            }
-          : { toolsRemoved: [{ name: "onlooker_ask" }] }),
-      },
-    ]);
+    expect(sessionTranscript(enabled).filter(isSystem).slice(1)).toEqual([expected.delta]);
     await enabled.session.prompt("/onlooker on");
     await enabled.session.prompt("Recreate the private Onlooker session.");
     expect(reviewRequests).toHaveLength(2);

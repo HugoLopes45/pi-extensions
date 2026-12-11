@@ -22,6 +22,7 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "pi-hl-utils/record";
 import { stringMatching } from "pi-hl-utils/testing/matchers";
 import { createMenuTui, keys, menuDriver } from "pi-hl-utils/testing/menu-ui";
 import { Type } from "typebox";
@@ -2015,12 +2016,14 @@ const packResult = Type.Array(
 );
 
 it("packs the compiled entry, its chunks and the notices without sources", () => {
-  const output: unknown = JSON.parse(
+  const parsed: unknown = JSON.parse(
     execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
       cwd: packageDirectory,
       encoding: "utf8",
     }),
   );
+  // npm 12 keys the packs by package name; npm 11 lists them.
+  const output = isRecord(parsed) ? Object.values(parsed) : parsed;
   if (!Value.Check(packResult, output)) throw new Error("Unexpected npm pack output");
   const files = output.flatMap((pack) => pack.files.map((file) => file.path));
   expect(files).toEqual(

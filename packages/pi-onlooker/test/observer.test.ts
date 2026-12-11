@@ -1875,6 +1875,35 @@ it("bounds the first Review of a long session by the automatic seed budget", asy
   expectPrefix(privateRequests[1], privateRequests[0]);
 });
 
+it("keeps the Onlooker Session when the observed setup changes, updating it in place", async () => {
+  const privateRequests: PrivateRequest[] = [];
+  globalThis.onlookerObserverTest = longSessionStream({}, privateRequests);
+  const session = await activeFixture();
+  const config = {
+    ...onlookerSettings.readSettings(session).settings,
+    enabled: true,
+    reviewEvery: "request" as const,
+  };
+  const observer = createObserver(session, config, "headless-root");
+  globalThis.onlookerObserverTest.settled = (aborted) => observer.settled(aborted);
+  onTestFinished(() => observer.dispose());
+  await session.prompt("First task");
+  session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== "bash"));
+  await session.prompt("Second task");
+  expect(observer.status.lastError).toBeNull();
+  expect(privateRequests).toHaveLength(2);
+  const update = seedPayload(privateRequests[1]);
+  expect(update.header).toContain("Incremental update.");
+  expect(update.header).toContain("observedSetup replaces the previous one.");
+  expect(update.evidence.observedSetup?.systemPrompt).toBe(session.systemPrompt);
+  expect(update.evidence.observedSetup?.tools.map((tool) => tool.name)).not.toContain("bash");
+  expect(update.evidence.messages[0]).toEqual({
+    role: "user",
+    content: [{ type: "text", text: "Second task" }],
+  });
+  expectPrefix(privateRequests[1], privateRequests[0]);
+});
+
 it("keeps an in-flight Review current when the observed model changes under an Onlooker with its own", async () => {
   const privateRequests: PrivateRequest[] = [];
   const reviewHeld = Promise.withResolvers<void>();

@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
@@ -91,6 +92,7 @@ const REPLY = sse([
 interface BoundUi {
   notices: string[];
   menus: string[];
+  footer?: string | undefined;
 }
 
 async function startPi(
@@ -170,6 +172,9 @@ async function startPi(
         ...uiContext,
         notify: (message: string) => {
           ui.notices.push(message);
+        },
+        setStatus: (_key, text) => {
+          ui.footer = text;
         },
         // The menu is shown, read and closed with Escape, so the command returns.
         custom: (factory) =>
@@ -384,6 +389,23 @@ describe("inside Pi", () => {
     expect(usage[0]?.headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
     expect(usage[0]?.headers.get("anthropic-beta")).toBe("oauth-2025-04-20");
     expect(messageRequests(sent)).toHaveLength(1);
+  });
+
+  it("keeps the spent limit in the footer when the 429 headers report usage", async () => {
+    const ui: BoundUi = { notices: [], menus: [] };
+    await runPrompt(
+      (url) =>
+        url.endsWith("/api/oauth/usage")
+          ? Response.json({ five_hour: { utilization: 100, resets_at: null } })
+          : rateLimited({
+              "anthropic-ratelimit-unified-5h-utilization": "0.5",
+            })(),
+      undefined,
+      [],
+      {},
+      ui,
+    );
+    expect(stripVTControlCharacters(ui.footer ?? "")).toBe("Claude 5-hour limit reached");
   });
 
   it("preserves a replacement prompt while moving only Pi documentation", async () => {
