@@ -19,6 +19,7 @@ import {
 import {
   createAgentSession,
   DefaultResourceLoader,
+  type ExtensionFactory,
   type ExtensionUIContext,
   initTheme,
   ModelRuntime,
@@ -27,6 +28,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createMenuTui, keys, menuDriver } from "pi-hl-utils/testing/menu-ui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import contextKitExtension from "../extensions/index.ts";
 
 const sessions: { dispose(): void }[] = [];
 
@@ -52,6 +55,7 @@ async function start(
   contextKit?: unknown,
   keepRecentTokens = 1_000,
   legacyContextKit?: unknown,
+  before?: ExtensionFactory,
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-context-kit-agent-"));
   const cwd = mkdtempSync(join(tmpdir(), "pi-context-kit-cwd-"));
@@ -101,7 +105,10 @@ async function start(
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    additionalExtensionPaths: [resolve(import.meta.dirname, "../extensions/index.ts")],
+    additionalExtensionPaths: before
+      ? []
+      : [resolve(import.meta.dirname, "../extensions/index.ts")],
+    extensionFactories: before ? [before, contextKitExtension] : [],
   });
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
@@ -860,8 +867,74 @@ describe("pi-context-kit inside Pi", () => {
     expect(handoffOptions?.toolChoice).toBe(turnOptions?.toolChoice);
     expect(handoffOptions?.maxTokens).toBe(4_096);
     expect(handoffMessages).toBe(live + 1);
-    expect(result.summary).toBe("## Goal\nKeep going\n\n<read-files>\na.ts\n</read-files>");
+    const first = session.sessionManager
+      .getBranch()
+      .find((entry) => entry.type === "message" && entry.message.role === "user");
+    expect(result.summary).toBe(
+      `## Goal\nKeep going\n\n<read-files>\na.ts\n</read-files>\n\nEarlier user entries, oldest to newest: ${first?.id}. Use recall(entryId) for exact wording. Check later corrections before acting.`,
+    );
     expect(result.details).toEqual({ readFiles: ["a.ts"], modifiedFiles: [] });
+  });
+
+  it("recovers a discarded correction by ID when the handoff omits it", async () => {
+    const { session, faux } = await start(
+      [
+        fauxAssistantMessage("noted"),
+        fauxAssistantMessage("updated"),
+        fauxAssistantMessage("continuing"),
+        fauxAssistantMessage("## Goal\nFinish the work"),
+      ],
+      200_000,
+      true,
+      { background: false },
+      100,
+    );
+    await session.prompt("Use blue");
+    await session.prompt("Correction: use green");
+    await session.prompt("Continue ".repeat(100));
+    const users = session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "message" && entry.message.role === "user");
+    const [first, correction, retained] = users;
+    if (!first || !correction || !retained) throw new Error("missing user messages");
+    const result = await session.compact();
+    expect(result.firstKeptEntryId).toBe(retained.id);
+    expect(result.summary).toContain(`${first.id}, ${correction.id}`);
+    expect(result.summary).not.toContain(retained.id);
+    expect(result.summary).not.toContain("green");
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("recall", { entryId: correction.id })),
+      fauxAssistantMessage("recovered"),
+    ]);
+    await session.prompt("Read the correction");
+    const read = session.messages.findLast((message) => message.role === "toolResult");
+    expect(JSON.stringify(read)).toContain("Correction: use green");
+  });
+
+  it("keeps a fitting note without requesting another when only the references overflow", async () => {
+    const notes: string[] = [];
+    const { session } = await start(
+      [
+        fauxAssistantMessage("noted"),
+        fauxAssistantMessage("done"),
+        (_context, options) => {
+          if (!options?.maxTokens || options.maxTokens >= 4_096)
+            throw new Error("expected a bounded note");
+          const note = "x".repeat(options.maxTokens * 4);
+          notes.push(note);
+          return fauxAssistantMessage(note);
+        },
+      ],
+      200_000,
+      true,
+      { threshold: 4_000, progressRatio: 1, background: false },
+      100,
+    );
+    await session.prompt("Old instruction");
+    await session.prompt("Continue ".repeat(100));
+    const result = await session.compact();
+    expect(notes).toHaveLength(1);
+    expect(result.summary).toBe(notes[0]);
   });
 
   it("includes all active system instructions in the retained handoff budget", async () => {
@@ -994,6 +1067,11 @@ describe("pi-context-kit inside Pi", () => {
     expect(notes).toEqual(["Background note"]);
     expect(noteMessages[0]).toBeLessThan(live + 1);
     expect(result.summary).toMatch(/^## Goal\nBackground note/);
+    const users = session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "message" && entry.message.role === "user");
+    expect(result.summary).toContain(users[0]?.id);
+    expect(result.summary).not.toContain(users[1]?.id);
   });
 
   it.each(["tree", "reload", "disable", "abort"])(
@@ -1269,6 +1347,92 @@ describe("pi-context-kit inside Pi", () => {
     expect(result.summary).toContain("Pi summary");
   });
 
+  it("does not link text replaced by an earlier turn-end handler", async () => {
+    let hidden = "";
+    let noteInput = "";
+    const before: ExtensionFactory = (pi) => {
+      pi.on("turn_end", (event) => {
+        if (hidden) return;
+        const user = event.context.contextEntries.find(
+          (entry) =>
+            entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "user",
+        );
+        if (!user) throw new Error("missing user");
+        hidden = user.sourceEntry.id;
+        return {
+          entries: [
+            {
+              type: "context_edit",
+              targetId: hidden,
+              replacement: { content: "replacement ".repeat(3_500) },
+            },
+          ],
+        };
+      });
+    };
+    const { session } = await start(
+      [
+        fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
+        (context) => {
+          noteInput = JSON.stringify(context.messages);
+          return fauxAssistantMessage("## Goal\nContinue");
+        },
+        fauxAssistantMessage("done"),
+      ],
+      200_000,
+      true,
+      { threshold: 13_000, background: false },
+      1_000,
+      undefined,
+      before,
+    );
+    await session.prompt(`Discard this. ${"history ".repeat(5_000)}`);
+    expect(noteInput).toContain("replacement ");
+    expect(noteInput).not.toContain("Discard this.");
+    const saved = session.sessionManager.getBranch().find((entry) => entry.type === "compaction");
+    expect(saved?.summary).toContain("## Goal");
+    expect(saved?.summary).not.toContain(hidden);
+  });
+
+  it("keeps the previous handler's edit to a retained result after handoff", async () => {
+    const before: ExtensionFactory = (pi) => {
+      pi.on("turn_end", (event) => {
+        const [targetId] = event.toolResultEntryIds;
+        if (targetId)
+          return {
+            entries: [
+              {
+                type: "context_edit",
+                targetId,
+                replacement: { content: "short receipt" },
+              },
+            ],
+          };
+      });
+    };
+    const { session } = await start(
+      [
+        fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
+        fauxAssistantMessage("## Goal\nResume with receipt"),
+        fauxAssistantMessage("done"),
+      ],
+      200_000,
+      true,
+      { threshold: 13_000, background: false },
+      1_000,
+      undefined,
+      before,
+    );
+    await session.prompt(`Read b.ts. ${"history ".repeat(5_000)}`);
+    const projection = session.sessionManager.buildSessionProjection();
+    expect(projection.entries.some((entry) => entry.sourceEntry.type === "compaction")).toBe(true);
+    const receipt = projection.messages.find((message) => message.role === "toolResult");
+    expect(receipt?.role === "toolResult" && receipt.content[0]).toEqual({
+      type: "text",
+      text: "short receipt",
+    });
+  });
+
   it("compacts at an early threshold and continues with the latest tool result", async () => {
     const main = [
       fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
@@ -1341,6 +1505,7 @@ describe("pi-context-kit inside Pi", () => {
       .filter((entry) => entry.type === "compaction");
     expect(compactions).toHaveLength(1);
     expect(compactions[0]?.summary).toContain("Pi summary");
+    expect(compactions[0]?.summary).not.toContain("Earlier user entries");
     expect(JSON.stringify(session.messages.at(-1))).toContain("done");
   });
 
@@ -2090,6 +2255,27 @@ describe("pi-context-kit inside Pi", () => {
     expect(retainedIds).toContain(
       latest?.type === "compaction" ? latest.firstKeptEntryId : undefined,
     );
+  });
+
+  it("ranks the user source above twenty previous recall results", async () => {
+    const { session } = await start([
+      fauxAssistantMessage("stored"),
+      fauxAssistantMessage(fauxToolCall("recall", { query: "MARKER" })),
+      fauxAssistantMessage("found"),
+    ]);
+    await session.prompt("Remember MARKER");
+    for (let i = 0; i < 20; i++)
+      session.sessionManager.appendMessage({
+        role: "toolResult",
+        toolName: "recall",
+        toolCallId: `copy-${i}`,
+        content: [{ type: "text", text: "Remember MARKER" }],
+        isError: false,
+        timestamp: Date.now(),
+      });
+    await session.prompt("Find the original");
+    const result = session.messages.findLast((message) => message.role === "toolResult");
+    expect(JSON.stringify(result)).toContain("user: Remember MARKER");
   });
 
   it("lets the model recall raw text removed by a context edit", async () => {

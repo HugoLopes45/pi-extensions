@@ -34,6 +34,35 @@ describe("searchEntries", () => {
     );
   });
 
+  it.each([false, true])("pages sources before recall results with regex=%s", async (regex) => {
+    const t = new Transcript();
+    const user = t.user("Keep MARKER");
+    const older = t.tool("recall", {}, "MARKER copy");
+    const result = t.tool("bash", {}, "MARKER");
+    const newer = t.tool("recall", {}, "MARKER copy");
+    const branch = t.branch();
+    const options = { query: "marker", regex, limit: 2 };
+    expect(await searchEntries(branch, options)).toBe(
+      `${result} toolResult bash: [bash result] MARKER\n${user} user: Keep MARKER\n[4 matches. Use offset=2 for more.]`,
+    );
+    expect(await searchEntries(branch, { ...options, offset: 2 })).toBe(
+      `${newer} toolResult recall: [recall result] MARKER copy\n${older} toolResult recall: [recall result] MARKER copy`,
+    );
+    expect(await searchEntries(branch, { query: "copy", regex })).toContain(older);
+    expect(readEntry(branch, user, {})).toBe("Keep MARKER");
+  });
+
+  it("keeps assistant queries in chronological rank but moves their results last", async () => {
+    const t = new Transcript();
+    const source = t.user("Use MARKER");
+    const copy = t.tool("recall", { query: "MARKER" }, "Use MARKER");
+    const hits = (await searchEntries(t.branch(), { query: "MARKER" })).split("\n");
+    expect(hits).toHaveLength(3);
+    expect(hits[0]).toContain("assistant:");
+    expect(hits[1]).toContain(source);
+    expect(hits[2]).toContain(copy);
+  });
+
   it("supports regex, paging, and reports no match", async () => {
     const t = new Transcript();
     const ids = [t.user("error 1"), t.user("error 2"), t.user("error 3")];

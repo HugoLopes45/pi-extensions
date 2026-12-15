@@ -944,7 +944,7 @@ function rename(state: Awaited<ReturnType<typeof session>>) {
   });
 }
 
-it.each(["rename-changes", "rename-versioned"])(
+it.each(["rename-changes", "rename-versioned", "rename-responsive"])(
   "renames the symbol in every file of the workspace edit (%s)",
   async (mode) => {
     const state = await renameSession(mode);
@@ -1033,6 +1033,10 @@ it("checks at most ten changed files and counts the rest", async () => {
 it.each([
   ["rename-prepare-null", "Rename is not available at this position"],
   ["rename-stale", "is stale"],
+  ["rename-unverified", "version"],
+  ["rename-diverging", "version"],
+  ["rename-probe-stale", "stale"],
+  ["rename-wrong-version", "version"],
   ["rename-overlap", "overlap"],
   ["rename-resource", "resource operation"],
 ])("refuses a rename without writing any file (%s)", async (mode, reason) => {
@@ -1134,6 +1138,17 @@ it("moves the file and updates the imports that name it", async () => {
   });
 });
 
+it("updates the importer that is already open during a move", async () => {
+  const state = await renameFileSession("rename-file");
+  await tool(state, "hl_lsp_diagnostics", { paths: ["index.ts"] });
+  expect(await renameFile(state, "lib.ts", "util.ts")).toMatchObject({
+    details: { outcome: "completed" },
+  });
+  expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe(
+    'import { value } from "./util";\n',
+  );
+});
+
 it("checks the moved file for errors", async () => {
   const state = await renameFileSession("rename-file-errors");
   await writeFile(join(state.cwd, "lib.ts"), "export const ERROR = 1;\n");
@@ -1204,7 +1219,7 @@ it.each([
   },
 );
 
-it("reports the journal when the file cannot be moved", async () => {
+it("refuses a blocked destination before rewriting imports", async () => {
   vi.stubEnv("PI_CODING_AGENT_DIR", await directory());
   onTestFinished(() => {
     vi.unstubAllEnvs();
@@ -1214,13 +1229,12 @@ it("reports the journal when the file cannot be moved", async () => {
   const result = await renameFile(state, "lib.ts", "blocked/util.ts");
   expect(result).toMatchObject({
     isError: true,
-    details: { outcome: "failed" },
+    details: { outcome: "refused" },
   });
-  expect(JSON.stringify(result)).toContain("Inspect files for partial edits: index.ts.");
-  expect(JSON.stringify(result)).toContain("Review the edit journal:");
+  expect(JSON.stringify(result)).toContain("blocked");
   expect(await readFile(join(state.cwd, "lib.ts"), "utf8")).toBe("export const value = 1;\n");
   expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe(
-    'import { value } from "./util";\n',
+    'import { value } from "./lib";\n',
   );
 });
 
@@ -1789,7 +1803,7 @@ it("does not call errors new when no check ran before the edit", async () => {
       { type: "text", text: "Wrote index.ts" },
       {
         type: "text",
-        text: "hl-lsp: 2 errors in index.ts; no check ran before this edit, so some may be older\n1:1 error 2322 Untrusted diagnostic prose\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 2 errors in index.ts; no check ran before this edit, so some may be older\n1:1 error 2322 Untrusted diagnostic prose\n2:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
@@ -1842,7 +1856,7 @@ it("appends one error when an edit adds a second identical error", async () => {
       { type: "text", text: "Wrote index.ts" },
       {
         type: "text",
-        text: "hl-lsp: 1 new error in index.ts\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 1 new error in index.ts\n2:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });

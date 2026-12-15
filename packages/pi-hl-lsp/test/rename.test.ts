@@ -16,19 +16,156 @@ import { directory } from "./fixtures.js";
 const links = vi.hoisted(() => ({
   failure: undefined as string | undefined,
   editorSave: undefined as string | undefined,
+  afterJournal: undefined as string | undefined,
+  atReplace: undefined as string | undefined,
+  atPublish: undefined as string | undefined,
+  atMove: undefined as string | undefined,
+  noLinks: false,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fsPromises>();
   return {
     ...actual,
+    rename: async (from: string, to: string) => {
+      if (links.atReplace && (links.atReplace === to || links.atReplace === from)) {
+        await actual.writeFile(links.atReplace, "last save");
+        links.atReplace = undefined;
+      }
+      await actual.rename(from, to);
+      if (from === links.atPublish) await actual.writeFile(from, "competing save");
+      if (links.afterJournal && to.endsWith(".json"))
+        await actual.writeFile(links.afterJournal, "editor save");
+    },
     link: async (from: string, to: string) => {
-      if (links.failure === undefined) return actual.link(from, to);
+      if (links.noLinks) throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+      if (links.atMove === from) {
+        await actual.link(from, to);
+        await actual.writeFile(from + ".save", "new source");
+        await actual.rename(from + ".save", from);
+        return;
+      }
+      if (links.failure === undefined || (!to.endsWith("new.ts") && !to.endsWith("moved.ts")))
+        return actual.link(from, to);
       if (links.editorSave) await actual.writeFile(links.editorSave, "editor save");
       throw Object.assign(new Error(`${links.failure}: link failed`), {
         code: links.failure,
       });
     },
   };
+});
+
+it.each(["atReplace", "atPublish"] as const)(
+  "never clobbers a last-moment save (%s)",
+  async (point) => {
+    const root = await directory();
+    vi.stubEnv("PI_CODING_AGENT_DIR", await directory());
+    const response = await twoFiles(root);
+    links[point] = join(root, "index.ts");
+    onTestFinished(() => {
+      links[point] = undefined;
+      vi.unstubAllEnvs();
+    });
+    const result = await applyWorkspaceEdit(response, root, undefined);
+    expect(await readFile(join(root, "index.ts"), "utf8")).toBe(
+      point === "atReplace" ? "last save" : "competing save",
+    );
+    expect(result).toMatchObject({ outcome: "failed" });
+    expect(await readFile(join(root, "other.ts"), "utf8")).toBe(originals[1]);
+  },
+);
+
+it("keeps every original path on a filesystem without hard links", async () => {
+  const root = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", await directory());
+  const response = await twoFiles(root);
+  links.noLinks = true;
+  onTestFinished(() => {
+    links.noLinks = false;
+    vi.unstubAllEnvs();
+  });
+  const result = await applyWorkspaceEdit(response, root, undefined);
+  expect(result.outcome).not.toBe("written");
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+});
+
+it("does not unlink a replacement source after linking a move", async () => {
+  const root = await directory();
+  const from = join(root, "old.ts");
+  const to = join(root, "new.ts");
+  await writeFile(from, "original");
+  links.atMove = from;
+  onTestFinished(() => {
+    links.atMove = undefined;
+  });
+  await expect(moveFile({ from, to })).rejects.toThrow("changed");
+  expect(await filesIn(root, ["old.ts", "new.ts"])).toEqual(["new source", "original"]);
+});
+
+it("keeps a save made after planning and reports the retained journal", async () => {
+  const agentDir = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  const root = await directory();
+  const response = await twoFiles(root);
+  links.afterJournal = join(root, "other.ts");
+  onTestFinished(() => {
+    links.afterJournal = undefined;
+    vi.unstubAllEnvs();
+  });
+  const result = await applyWorkspaceEdit(response, root, undefined);
+  expect(await readFile(join(root, "other.ts"), "utf8")).toBe("editor save");
+  expect(result).toMatchObject({ outcome: "failed" });
+  expect(await readdir(join(agentDir, "hl-lsp", "journal"))).toHaveLength(1);
+});
+
+it("does not create directories for a refused move", async () => {
+  const root = await directory();
+  const response = await twoFiles(root);
+  const from = join(root, "index.ts");
+  const move = { from, to: join(root, "missing", "new.ts") };
+  const synced = { file: from, version: 1, text: "outdated" };
+  expect(await applyWorkspaceEdit(response, root, synced, move)).toMatchObject({
+    outcome: "refused",
+  });
+  expect(await readdir(root)).toEqual(["index.ts", "other.ts"]);
+});
+
+it("refuses a changed workspace response before applying either edit", async () => {
+  const root = await directory();
+  const response = await twoFiles(root);
+  const result = await applyWorkspaceEdit(response, root, undefined, undefined, async () => ({}));
+  expect(result).toMatchObject({ outcome: "refused" });
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+});
+
+it.each(["from", "to"] as const)("queues a move without edits behind its %s path", async (key) => {
+  const root = await directory();
+  const move = { from: join(root, "a.ts"), to: join(root, "b.ts") };
+  await writeFile(move.from, "old");
+  const pending = await withFileMutationQueue(move[key], async () => {
+    const result = applyWorkspaceEdit({}, root, undefined, move);
+    await delay(100);
+    expect(await readdir(root)).toEqual(["a.ts"]);
+    return { result };
+  });
+  expect(await pending.result).toMatchObject({ outcome: "written" });
+  expect(await readFile(move.to, "utf8")).toBe("old");
+});
+
+it("reports malformed JSON without losing other recovery notices", async () => {
+  const agentDir = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const dir = join(agentDir, "hl-lsp", "journal");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "bad.json"), "{");
+  await writeFile(join(dir, "other.json"), "{}");
+  const notes = await recoverInterruptedEdits();
+  expect(notes).toHaveLength(2);
+  expect(notes.join(" ")).toContain("bad.json");
+  expect(notes.join(" ")).toContain("other.json");
+  expect(await readFile(join(dir, "bad.json"), "utf8")).toBe("{");
 });
 
 const start = { line: 0, character: 0 };
@@ -325,8 +462,7 @@ it("keeps the permissions of an edited file", async () => {
   expect((await stat(join(root, "index.ts"))).mode & 0o777).toBe(0o664);
 });
 
-// Starts an apply of the two-file edit with a move in a child process, paused before it removes its journal.
-async function pausedApply(root: string) {
+async function pausedApply(root: string, boundary = "journal") {
   vi.stubEnv("PI_CODING_AGENT_DIR", await directory());
   onTestFinished(() => {
     vi.unstubAllEnvs();
@@ -335,9 +471,13 @@ async function pausedApply(root: string) {
   const fixture = fileURLToPath(new URL("paused-apply.ts", import.meta.url));
   const from = join(root, "other.ts");
   const to = join(root, "moved.ts");
-  const child = spawn(process.execPath, [fixture, root, JSON.stringify(response), from, to], {
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+  const child = spawn(
+    process.execPath,
+    [fixture, root, JSON.stringify(response), from, to, boundary],
+    {
+      stdio: ["ignore", "pipe", "inherit"],
+    },
+  );
   const exited = once(child, "exit");
   onTestFinished(async () => {
     child.kill("SIGKILL");
@@ -347,6 +487,21 @@ async function pausedApply(root: string) {
     if (String(chunk).includes("paused")) return { child, exited };
   throw new Error("The child process exited before it paused");
 }
+
+it("names the exact backup to recover when interrupted before publication", async () => {
+  const root = await directory();
+  const { child, exited } = await pausedApply(root, "backup");
+  child.kill("SIGKILL");
+  await exited;
+  const backup = (await readdir(root)).find((name) => name.endsWith(".bak"));
+  if (!backup) throw new Error("Missing displaced file");
+  const original = join(root, "index.ts");
+  const saved = join(root, backup);
+  const [note] = await recoverInterruptedEdits();
+  expect(note).toContain(`${original} was moved to ${saved}`);
+  expect(await readFile(saved, "utf8")).toBe(originals[0]);
+  await expect(readFile(original)).rejects.toMatchObject({ code: "ENOENT" });
+});
 
 it("leaves an edit alone while the process that applies it runs", async () => {
   const root = await directory();

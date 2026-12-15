@@ -55,7 +55,7 @@ import {
   projectedMessages,
   toDrafts,
 } from "../src/context.ts";
-import { handoffSummary } from "../src/handoff.ts";
+import { handoffSummary, userReferences } from "../src/handoff.ts";
 import { type MaintenancePlan, planMaintenance } from "../src/maintain.ts";
 import {
   contextKitMenuSpec,
@@ -197,7 +197,7 @@ export default function contextKit(pi: ExtensionAPI): void {
     const { keepRecentTokens, reserveTokens } = compactionSettings(model);
     const keptEntryId = recentStart(ctx, keepRecentTokens);
     if (!keptEntryId) return undefined;
-    const retained = keptTokens(ctx, keptEntryId);
+    const retained = keptTokens(ctx.sessionManager.buildSessionProjection().entries, keptEntryId);
     const availableTokens = Math.floor(limit * config.progressRatio - retained);
     if (availableTokens <= 0) return undefined;
     const start = input.entries.findIndex((entry) => entry.sourceEntry.id === keptEntryId);
@@ -247,26 +247,33 @@ export default function contextKit(pi: ExtensionAPI): void {
     ready: BackgroundNote | undefined;
     keptEntryId: string;
     limit: number;
-    /** Undefined when only the background note may be used. */
-    messages: Message[] | undefined;
+    entries: readonly ProjectedSessionEntry[];
+    allowFresh: boolean;
     focus?: string | undefined;
     signal: AbortSignal;
     cancelBackground: () => void;
   }) => {
-    const { ctx, branch, ready } = input;
-    const compaction = (note: Note, firstKeptEntryId: string) => ({
-      ...handoffSummary(note.note, branch),
-      firstKeptEntryId,
-      usage: note.usage,
-    });
+    const { ctx, branch, ready, entries } = input;
+    const compaction = (note: Note, firstKeptEntryId: string, kept: number) => {
+      const { summary, details } = handoffSummary(note.note, branch);
+      const { limit, config } = input;
+      if (!fits(summary, kept, limit, config.progressRatio)) return undefined;
+      const linked = summary + userReferences(entries, firstKeptEntryId);
+      return {
+        summary: fits(linked, kept, limit, config.progressRatio) ? linked : summary,
+        details,
+        firstKeptEntryId,
+        usage: note.usage,
+      };
+    };
     if (ready) {
-      const result = compaction(ready, firstEntryAfter(branch, ready.leafId) ?? input.keptEntryId);
-      const kept = keptTokens(ctx, result.firstKeptEntryId);
-      if (fits(result.summary, kept, input.limit, input.config.progressRatio)) return result;
+      const id = firstEntryAfter(branch, ready.leafId) ?? input.keptEntryId;
+      const result = compaction(ready, id, keptTokens(entries, id));
+      if (result) return result;
     }
-    const retained = keptTokens(ctx, input.keptEntryId);
+    const retained = keptTokens(entries, input.keptEntryId);
     const availableTokens = Math.floor(input.limit * input.config.progressRatio - retained);
-    if (!input.messages || availableTokens <= 0) {
+    if (!input.allowFresh || availableTokens <= 0) {
       input.cancelBackground();
       return undefined;
     }
@@ -275,17 +282,14 @@ export default function contextKit(pi: ExtensionAPI): void {
       registry: ctx.modelRegistry,
       model: input.model,
       sessionId: ctx.sessionManager.getSessionId(),
-      messages: input.messages,
+      messages: convertToLlm(projectedMessages(entries)),
       reasoning: reasoning(),
       focus: input.focus,
       signal: input.signal,
       maxTokens: Math.min(input.model.maxTokens, availableTokens),
     });
     if (!note) return undefined;
-    const result = compaction(note, input.keptEntryId);
-    return fits(result.summary, retained, input.limit, input.config.progressRatio)
-      ? result
-      : undefined;
+    return compaction(note, input.keptEntryId, retained);
   };
 
   /** Starts a background note shortly before the threshold, so compaction need not wait for one. */
@@ -299,7 +303,7 @@ export default function contextKit(pi: ExtensionAPI): void {
     if (!config.background || !keptEntryId) return;
     if (result.tokens <= limit - speculationLead(limit)) return;
     if (result.tokens > limit) return;
-    const budget = Math.floor(limit * config.progressRatio - keptTokens(ctx, keptEntryId));
+    const budget = Math.floor(limit * config.progressRatio - keptTokens(turn.entries, keptEntryId));
     if (budget <= 0) return;
     const context = messages();
     const maxTokens = Math.min(model.maxTokens, budget);
@@ -331,14 +335,10 @@ export default function contextKit(pi: ExtensionAPI): void {
     if (result.tokens <= limit || !recent || failedEpoch === current) return undefined;
     const writing = background.writing(current);
     if (writing && result.tokens < piThreshold(model)) return "waiting" as const;
-    return tryHandoff(turn, recent, writing ? undefined : messages);
+    return tryHandoff(turn, recent, !writing);
   };
 
-  const tryHandoff = async (
-    turn: Turn,
-    keptEntryId: string,
-    messages: (() => Message[]) | undefined,
-  ) => {
+  const tryHandoff = async (turn: Turn, keptEntryId: string, allowFresh: boolean) => {
     const { ctx, current } = turn;
     const signal = ctx.signal ?? new AbortController().signal;
     try {
@@ -350,7 +350,8 @@ export default function contextKit(pi: ExtensionAPI): void {
         ready: await background.takeReady(current, turn.branch),
         keptEntryId,
         limit: turn.limit,
-        messages: messages?.(),
+        entries: applyEdits(turn.entries, turn.result.edits),
+        allowFresh,
         signal,
         cancelBackground: () => background.cancel(),
       });
@@ -443,17 +444,14 @@ export default function contextKit(pi: ExtensionAPI): void {
       showStatus(ctx, config);
       return undefined;
     }
-    if (
-      event.outcome === "error" ||
-      (event.message.role === "assistant" && event.message.stopReason === "length")
-    )
-      return undefined;
+    if (incompleteTurn(event)) return undefined;
     const result = await maintainTurn(event, ctx, config);
     if (ctx.signal?.aborted) {
       background.cancel();
       return undefined;
     }
-    return result;
+    // Pi replaces, rather than appends to, earlier handlers' boundary drafts.
+    return result && { entries: [...event.entries, ...result.entries] };
   });
 
   const handoffBeforeCompact = async (
@@ -476,7 +474,8 @@ export default function contextKit(pi: ExtensionAPI): void {
       keptEntryId: preparation.firstKeptEntryId,
       limit: Math.min(threshold(model, config), model.contextWindow),
       // The live context no longer fits the model after an overflow.
-      messages: event.reason === "overflow" || writing ? undefined : liveMessages(ctx),
+      allowFresh: event.reason !== "overflow" && !writing,
+      entries: ctx.sessionManager.buildSessionProjection().entries,
       focus: customInstructions,
       signal: event.signal,
       cancelBackground: () => background.cancel(),
@@ -661,7 +660,7 @@ export default function contextKit(pi: ExtensionAPI): void {
     description:
       "Search or read earlier text on the current session branch, including messages removed by compaction and tool outputs that were pruned or elided. " +
       "Other branches are excluded. Images are represented only by MIME type. " +
-      "Pass `query` to list matching entries with their IDs, newest first. Pass `entryId` to read one entry's text, with pagination for large entries.",
+      "Pass `query` to list matches with IDs. Prior recall results come last, newest first within each group. Assistant calls keep their normal rank. Pass `entryId` to read one entry's text, with pagination for large entries.",
     parameters: Type.Object({
       query: Type.Optional(Type.String({ description: "Text to find, case-insensitive." })),
       regex: Type.Optional(Type.Boolean({ description: "Treat query as a regular expression." })),
@@ -687,6 +686,13 @@ export default function contextKit(pi: ExtensionAPI): void {
       return { content: [{ type: "text", text }], details: undefined };
     },
   });
+}
+
+function incompleteTurn(event: TurnEndEvent): boolean {
+  return (
+    event.outcome === "error" ||
+    (event.message.role === "assistant" && event.message.stopReason === "length")
+  );
 }
 
 /** One turn boundary's inputs and its current maintenance plan. */
@@ -731,8 +737,7 @@ function liveMessages(ctx: ExtensionContext): Message[] {
 }
 
 /** Tokens of the system prompt plus the projected context from `firstKeptEntryId` on. */
-function keptTokens(ctx: ExtensionContext, firstKeptEntryId: string): number {
-  const entries = ctx.sessionManager.buildSessionProjection().entries;
+function keptTokens(entries: readonly ProjectedSessionEntry[], firstKeptEntryId: string): number {
   const start = entries.findIndex((entry) => entry.sourceEntry.id === firstKeptEntryId);
   if (start < 0) return Number.POSITIVE_INFINITY;
   const system = getCurrentSystemMessage(projectedMessages(entries));
