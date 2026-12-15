@@ -15,6 +15,7 @@ import { noticeText, toolHeader } from "pi-hl-utils/ui";
 import { acknowledgement, line, page, recoveryNote, show } from "../src/todo-rendering.js";
 import {
   invalidTitle,
+  actionable,
   isOpen,
   openTasks,
   outputSchema,
@@ -39,28 +40,57 @@ function reminder(event: TurnEndEvent, customType: string, content: string): Tur
   };
 }
 
+function startLabel(task: Task) {
+  if (task.status === "failed") return "Retry";
+  return task.status === "blocked" ? "Resume" : "Start";
+}
+
 async function chooseAction(task: Task, ctx: ExtensionContext): Promise<Args | undefined> {
   const { id, title } = task;
-  const choice = await ctx.ui.select(title, ["Start", "Mark done", "Rename", "Cancel task"]);
+  const actions = ["Block", "Mark failed", "Rename", "Cancel task"];
+  if (actionable(task)) actions.unshift("Mark done");
+  if (task.status !== "active") actions.unshift(startLabel(task));
+  const choice = await ctx.ui.select(title, actions);
   switch (choice) {
     case undefined:
       return;
-    case "Start":
+    case startLabel(task):
       return { action: "start", id };
+    case "Block":
+      return explainIssue(id, "block", ctx);
+    case "Mark failed":
+      return explainIssue(id, "fail", ctx);
     case "Mark done":
       return { action: "done", id };
     case "Cancel task":
       return { action: "cancel", id };
-    case "Rename": {
-      let draft = title;
-      for (;;) {
-        const name = await ctx.ui.editor("Rename task", draft);
-        if (name === undefined) return;
-        if (validTitle(name)) return { action: "rename", id, title: name };
-        ctx.ui.notify(noticeText("Todo", invalidTitle), "error");
-        draft = name;
-      }
-    }
+    case "Rename":
+      return renameTask(id, title, ctx);
+  }
+}
+
+async function explainIssue(
+  id: number,
+  action: "block" | "fail",
+  ctx: ExtensionContext,
+): Promise<Args | undefined> {
+  const reason = await ctx.ui.input(
+    action === "block" ? "What is blocking this task?" : "What failed?",
+  );
+  if (reason !== undefined) return { action, id, reason };
+}
+
+async function renameTask(
+  id: number,
+  draft: string,
+  ctx: ExtensionContext,
+): Promise<Args | undefined> {
+  for (;;) {
+    const name = await ctx.ui.editor("Rename task", draft);
+    if (name === undefined) return;
+    if (validTitle(name)) return { action: "rename", id, title: name };
+    ctx.ui.notify(noticeText("Todo", invalidTitle), "error");
+    draft = name;
   }
 }
 
@@ -68,14 +98,12 @@ export default function todo(pi: ExtensionAPI) {
   const tasks = new Map<number, Task>();
   let valid = true;
   function restore(_event: unknown, ctx: ExtensionContext) {
-    tasks.clear();
-    valid =
-      ctx.sessionManager
-        .getBranch()
-        .every(
-          (entry) =>
-            entry.type !== "custom" || entry.customType !== key || replay(tasks, entry.data),
-        ) && [...tasks.values()].filter((task) => task.status === "active").length <= 1;
+    const restoreEntry = replay(tasks);
+    valid = ctx.sessionManager
+      .getBranch()
+      .every(
+        (entry) => entry.type !== "custom" || entry.customType !== key || restoreEntry(entry.data),
+      );
     if (!valid) {
       tasks.clear();
       if (ctx.hasUI) ctx.ui.notify(invalidJournal, "error");
@@ -113,7 +141,7 @@ export default function todo(pi: ExtensionAPI) {
     }
     if (cycle.edits < 12 || cycle.nudges >= 2 || !pi.getActiveTools().includes("todo")) return;
     cycle.edits = 0;
-    const work = openTasks(tasks).filter((task) => task.status !== "blocked");
+    const work = openTasks(tasks).filter(actionable);
     const [active] = work;
     if (!active) return;
     cycle.nudges++;
@@ -164,10 +192,20 @@ export default function todo(pi: ExtensionAPI) {
     };
   }
   pi.registerCommand("todo", {
-    description: "View tasks or change one: /todo start|done <id>",
+    description: "Manage open tasks, view /todo expand or use /todo start|done <id>",
     async handler(input, ctx) {
       if (!valid) {
         ctx.ui.notify(invalidJournal, "error");
+        return;
+      }
+      if (input === "expand") {
+        const phases = Map.groupBy(tasks.values(), (task) => task.phase);
+        if (!phases.size) return ctx.ui.notify("No tasks.");
+        const detail = await ctx.ui.select(
+          "All tasks by phase",
+          [...phases.values()].flat().map(line),
+        );
+        if (detail) ctx.ui.notify(detail);
         return;
       }
       const args = input ? shortcut(input, ctx) : await menu(ctx);
@@ -213,7 +251,7 @@ export default function todo(pi: ExtensionAPI) {
       "Use todo for 3+ steps or requested checklists. Batch all items with the first work call. Mark verified tasks done by id. Never use a separate turn.",
     ],
     description:
-      "add: tasks, optional phase; auto-advances. block needs reason, rename needs title. update batches edits. list: open unless history=true.",
+      "add: tasks, optional phase; auto-advances. block (waiting) and fail (attempt failed) need reason. Use start before done for either. rename needs title. update batches edits. list: open unless history=true.",
     parameters,
     outputSchema,
     annotations: {
