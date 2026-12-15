@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import {
   defineTool,
   type ExtensionAPI,
@@ -12,12 +14,14 @@ import { noticeText, toolHeader } from "pi-hl-utils/ui";
 
 import { acknowledgement, line, page, recoveryNote, show } from "../src/todo-rendering.js";
 import {
+  invalidTitle,
   isOpen,
   openTasks,
   outputSchema,
   parameters,
   replay,
   update,
+  validTitle,
   type Args,
   type Task,
 } from "../src/todo-session.js";
@@ -48,8 +52,14 @@ async function chooseAction(task: Task, ctx: ExtensionContext): Promise<Args | u
     case "Cancel task":
       return { action: "cancel", id };
     case "Rename": {
-      const name = await ctx.ui.editor("Rename task", title);
-      if (name !== undefined) return { action: "rename", id, title: name };
+      let draft = title;
+      for (;;) {
+        const name = await ctx.ui.editor("Rename task", draft);
+        if (name === undefined) return;
+        if (validTitle(name)) return { action: "rename", id, title: name };
+        ctx.ui.notify(noticeText("Todo", invalidTitle), "error");
+        draft = name;
+      }
     }
   }
 }
@@ -75,53 +85,55 @@ export default function todo(pi: ExtensionAPI) {
   pi.on("session_start", restore);
   pi.on("session_tree", restore);
 
-  let cycle: { roundsLeft: number; mutations: number; nudges: number } | undefined;
+  let cycle: { roundsLeft: number; edits: number; nudges: number } | undefined;
   pi.on("before_agent_start", (event) => {
     cycle =
       event.messageType === "user" && valid
         ? {
             roundsLeft: [...tasks.values()].some(isOpen) ? 0 : 3,
-            mutations: 0,
+            edits: 0,
             nudges: 0,
           }
         : undefined;
   });
   pi.on("tool_result", (event) => {
-    if (!cycle || event.isError) return;
-    if (["bash", "edit", "write", "ast_edit", "eval"].includes(event.toolName)) cycle.mutations++;
+    if (cycle && !event.isError && ["edit", "write", "ast_edit"].includes(event.toolName))
+      cycle.edits++;
   });
   pi.on("turn_end", (event, ctx) => {
-    if (!cycle || event.outcome !== "completed" || !event.toolResults.length) return;
+    if (
+      !cycle ||
+      event.outcome !== "completed" ||
+      !event.toolResults.some((result) => !result.isError)
+    )
+      return;
     if (cycle.roundsLeft) {
-      if (!event.toolResults.some((result) => !result.isError)) return;
-      if (--cycle.roundsLeft || !pi.getActiveTools().includes("todo")) return;
-      if (
-        ctx.sessionManager
-          .getBranch()
-          .some((entry) => entry.type === "custom_message" && entry.customType === hintKey)
-      )
-        return;
+      if (--cycle.roundsLeft) return;
+      return planningReminder(event, ctx);
+    }
+    if (cycle.edits < 12 || cycle.nudges >= 2 || !pi.getActiveTools().includes("todo")) return;
+    cycle.edits = 0;
+    const work = openTasks(tasks).filter((task) => task.status !== "blocked");
+    const [active] = work;
+    if (!active) return;
+    cycle.nudges++;
+    return reminder(
+      event,
+      "hl-todo-progress",
+      `Actionable tasks still open: ${work.length}. If verified, use todo {"action":"done","id":${active.id}} alongside your next action.\n${work.slice(0, 2).map(line).join("\n")}`,
+    );
+  });
+  function planningReminder(event: TurnEndEvent, ctx: ExtensionContext) {
+    if (!pi.getActiveTools().includes("todo")) return;
+    const hinted = ctx.sessionManager
+      .getBranch()
+      .some((entry) => entry.type === "custom_message" && entry.customType === hintKey);
+    if (!hinted)
       return reminder(
         event,
         hintKey,
         "Track remaining steps with todo alongside your next call. Skip if nearly done.",
       );
-    }
-    return progressReminder(event, cycle);
-  });
-  function progressReminder(event: TurnEndEvent, budget: { mutations: number; nudges: number }) {
-    if (budget.mutations < 12 || budget.nudges >= 2 || !pi.getActiveTools().includes("todo"))
-      return;
-    budget.mutations = 0;
-    const work = openTasks(tasks).filter((task) => task.status !== "blocked");
-    const [active] = work;
-    if (!active) return;
-    budget.nudges++;
-    return reminder(
-      event,
-      "hl-todo-progress",
-      `Tasks still open: ${work.length}. If verified, use todo {"action":"done","id":${active.id}} alongside your next action.\n${work.slice(0, 2).map(line).join("\n")}`,
-    );
   }
   function inform(content: string) {
     pi.sendMessage({ customType: key, content, display: false }, { triggerTurn: false });
@@ -132,17 +144,20 @@ export default function todo(pi: ExtensionAPI) {
     if (content) inform(content);
   });
   function apply(args: Args, ctx: ExtensionContext) {
-    if (cycle) {
-      cycle.roundsLeft = 0;
-      cycle.mutations = 0;
-    }
     if (!valid) throw new Error(invalidJournal);
     const result = update(tasks, args);
-    if (args.action === "list") return page(result, args.offset, args.history);
-    pi.appendEntry(key, result);
-    if (cycle) cycle.nudges = 0;
-    for (const task of result) tasks.set(task.id, task);
-    show(ctx, key, tasks);
+    if (cycle) cycle.roundsLeft = 0;
+    if (args.action === "list") {
+      if (cycle) cycle.edits = 0;
+      return page(result, args.offset, args.history);
+    }
+    const changed = result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
+    if (changed.length) {
+      pi.appendEntry(key, changed);
+      if (cycle) cycle = { roundsLeft: 0, edits: 0, nudges: 0 };
+      for (const task of changed) tasks.set(task.id, task);
+      show(ctx, key, tasks);
+    }
     return {
       text: acknowledgement(result, args.action),
       data: { tasks: result },
@@ -175,14 +190,14 @@ export default function todo(pi: ExtensionAPI) {
     return { action: match[1] === "start" ? "start" : "done", id: task.id };
   }
   async function menu(ctx: ExtensionContext): Promise<Args | undefined> {
-    if (!tasks.size) {
-      ctx.ui.notify("No tasks.");
+    const items = openTasks(tasks);
+    if (!items.length) {
+      ctx.ui.notify("No open tasks.");
       return;
     }
-    const items = [...tasks.values()];
     const selected = await ctx.ui.select("Tasks", items.map(line));
     const task = items.find((t) => line(t) === selected);
-    if (!task || !isOpen(task)) return;
+    if (!task) return;
     const args = await chooseAction(task, ctx);
     if (tasks.get(task.id) !== task) {
       ctx.ui.notify("Task changed. Open /todo again.", "warning");

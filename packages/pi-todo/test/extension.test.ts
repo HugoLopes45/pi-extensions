@@ -8,7 +8,9 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import {
+  type ExtensionContext,
   createAgentSession,
+  createWriteToolDefinition,
   createCodemodeExtension,
   initTheme,
   ToolExecutionComponent,
@@ -17,9 +19,10 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
 import { recordToolOutputs } from "pi-hl-utils/testing/tool-testing";
+import { expectLinesFitWidth } from "pi-hl-utils/testing/ui-testing";
 import { it, expect, onTestFinished, vi } from "vitest";
 
 async function start() {
@@ -47,7 +50,21 @@ async function start() {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: [createCodemodeExtension({ mode: "on" }), recorder.extension],
+    extensionFactories: [
+      createCodemodeExtension({ mode: "on" }),
+      recorder.extension,
+      (pi) =>
+        pi.registerTool(
+          createWriteToolDefinition(cwd, {
+            operations: {
+              mkdir: async () => {},
+              writeFile: async (_path, content) => {
+                if (!content) throw new Error("Write failed");
+              },
+            },
+          }),
+        ),
+    ],
     additionalExtensionPaths: [resolve(import.meta.dirname, "../extensions/index.ts")],
   });
   await resourceLoader.reload();
@@ -168,7 +185,7 @@ it("previews the next work, fits narrow terminals and disappears when finished",
   expect(render(80).join(" ")).toContain("1/2");
   expect(render(80).join(" ")).toContain("●");
   expect(render(80).join(" ")).toContain("Verify migrations");
-  expect(visibleWidth(render(12).join(""))).toBeLessThanOrEqual(12);
+  expectLinesFitWidth([render(12).join("")], 12);
   await call({ action: "done", id: 2 });
   expect(render(80)).toEqual([]);
 });
@@ -266,14 +283,11 @@ it("bounds the recovery note and keeps the active item visible on a long plan", 
   expect(note.content).toContain("1 pending: Review 0 ");
   expect(note.content).not.toContain("2 pending:");
   expect(note.content).toContain("list");
-  const cursor = /offset=(\d+)/.exec(String(note.content));
-  if (!cursor) throw new Error("Missing cursor");
-  const seen = String(note.content)
-    .split("\n")
-    .filter((l) => /^\d+ /.test(l))
-    .map((l) => l.split(" ")[0]);
-  const page = await call({ action: "list", offset: Number(cursor[1]) });
-  expect(page.startsWith(String(seen.length) + " pending:")).toBe(true);
+  expect(note.content).not.toContain("offset=");
+  await call({ action: "done", id: 30 });
+  const page = await call({ action: "list" });
+  expect(page).toContain("1 active: Review 0 ");
+  expect(page).toContain("2 pending: Review 1 ");
   expect(note.content.length).toBeLessThanOrEqual(2048);
 });
 
@@ -378,6 +392,43 @@ it("keeps successful updates compact, with full details on expansion and visible
   expect(text()).toContain("Missing id");
 });
 
+it("offers only open tasks and skips the menu when all are closed", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["A", "B", "C"] });
+  await call({ action: "done", id: 1 });
+  await call({ action: "cancel", id: 2 });
+  const select = vi.fn<ExtensionContext["ui"]["select"]>().mockResolvedValue(undefined);
+  const notify = vi.fn<ExtensionContext["ui"]["notify"]>();
+  await session.bindExtensions({
+    uiContext: { ...session.extensionRunner.getUIContext(), select, notify },
+  });
+  await session.prompt("/todo");
+  expect(select.mock.calls[0]?.[1]).toEqual(["3 active: C"]);
+  await call({ action: "done", id: 3 });
+  await session.prompt("/todo");
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(notify).toHaveBeenCalledWith("No open tasks.");
+});
+
+it("keeps the invalid rename draft for correction", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Check"] });
+  const editor = vi
+    .fn<ExtensionContext["ui"]["editor"]>()
+    .mockResolvedValueOnce("Check\nJSON")
+    .mockResolvedValue("Check JSON");
+  await session.bindExtensions({
+    uiContext: {
+      ...session.extensionRunner.getUIContext(),
+      select: async (title, items) => (title === "Tasks" ? items[0] : "Rename"),
+      editor,
+    },
+  });
+  await session.prompt("/todo");
+  expect(editor).toHaveBeenNthCalledWith(2, "Rename task", "Check\nJSON");
+  expect(await call({ action: "list" })).toBe("1 active: Check JSON");
+});
+
 it("notifies on a blank menu edit without changing the title", async () => {
   const { session, call } = await start();
   await call({ action: "add", tasks: ["Check output"] });
@@ -386,7 +437,10 @@ it("notifies on a blank menu edit without changing the title", async () => {
     uiContext: {
       ...session.extensionRunner.getUIContext(),
       select: async (title, items) => (title === "Tasks" ? items[0] : "Rename"),
-      editor: async () => "  ",
+      editor: vi
+        .fn<ExtensionContext["ui"]["editor"]>()
+        .mockResolvedValueOnce("  ")
+        .mockResolvedValue(undefined),
       notify: (message) => notices.push(message),
     },
   });
@@ -553,6 +607,22 @@ it("preserves the provider message prefix through grouped calls and an unchanged
   expect(requests.at(-1)?.join("")).toContain("3 active: Check");
 });
 
+it("rejects fields belonging to another action without changing the plan", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["Fix"] });
+  for (const args of [
+    { action: "done", id: 1, tasks: ["Test"] },
+    { action: "add", tasks: ["Ship"], reason: "Waiting" },
+    { action: "list", id: 1 },
+    { action: "update", updates: [{ action: "done", id: 1 }], history: false },
+    { action: "start", id: 1, phase: "Build" },
+    { action: "rename", id: 1, title: "Test", offset: 0 },
+  ]) {
+    expect(await call(args)).toContain("Unexpected");
+  }
+  expect(await call({ action: "list", history: true })).toBe("1 active: Fix");
+});
+
 it("does not silently drop extra changes on a single edit", async () => {
   const { call } = await start();
   await call({ action: "add", tasks: ["A", "B"] });
@@ -705,26 +775,29 @@ it("does not repeat an ignored hint on the same branch after reload", async () =
   expect(hints).toHaveLength(1);
 });
 
-function commands(count: number) {
+function writes(count: number) {
   return fauxAssistantMessage(
-    Array.from({ length: count }, () => fauxToolCall("bash", { command: "true" })),
+    Array.from({ length: count }, () =>
+      fauxToolCall("write", { path: "example.txt", content: "updated" }),
+    ),
   );
 }
 
-it("nudges only twice at twelve successful commands with unfinished work, without forcing a turn", async () => {
+it("nudges only twice at twelve successful writes with unfinished work, without forcing a turn", async () => {
   const agent = await start();
   await agent.call({ action: "add", tasks: ["Fix", "Test"] });
   const requests = await work(agent, [
-    commands(11),
+    writes(11),
     readStep(),
-    fauxAssistantMessage(fauxToolCall("bash", { command: "exit 1" })),
-    commands(1),
-    commands(12),
-    commands(12),
+    fauxAssistantMessage(fauxToolCall("bash", { command: "true" })),
+    fauxAssistantMessage(fauxToolCall("write", { path: "example.txt", content: "" })),
+    writes(1),
+    writes(12),
+    writes(12),
   ]);
   expect(
     requests.map((messages) => messages.filter((m) => m.includes("still open")).length),
-  ).toEqual([0, 0, 0, 0, 1, 2, 2]);
+  ).toEqual([0, 0, 0, 0, 0, 1, 2, 2]);
   expectStablePrefix(requests);
 });
 
@@ -734,15 +807,15 @@ it("resets the interval on a list read but only restores the reminder budget on 
   const list = () => fauxAssistantMessage(fauxToolCall("todo", { action: "list" }));
   const done = fauxAssistantMessage(fauxToolCall("todo", { action: "done", id: 1 }));
   const requests = await work(agent, [
-    commands(11),
+    writes(11),
     list(),
-    commands(1),
-    commands(11),
-    commands(12),
+    writes(1),
+    writes(11),
+    writes(12),
     list(),
-    commands(12),
+    writes(12),
     done,
-    commands(12),
+    writes(12),
   ]);
   expect(
     requests.map((messages) => messages.filter((m) => m.includes("still open")).length),
@@ -750,11 +823,40 @@ it("resets the interval on a list read but only restores the reminder budget on 
   expect(requests.at(-1)?.join("")).toContain("still open: 1");
 });
 
+it("keeps the reminder interval and budget on rejected or unchanged edits", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Fix"] });
+  const requests = await work(agent, [
+    writes(11),
+    fauxAssistantMessage(fauxToolCall("todo", { action: "done", id: 99 })),
+    writes(1),
+    writes(12),
+    fauxAssistantMessage(fauxToolCall("todo", { action: "start", id: 1 })),
+    writes(12),
+  ]);
+  expect(
+    requests.map((messages) => messages.filter((m) => m.includes("still open")).length),
+  ).toEqual([0, 0, 0, 1, 2, 2, 2]);
+  expect(
+    agent.session.sessionManager
+      .getBranch()
+      .filter((entry) => entry.type === "custom" && entry.customType === "hl-todo"),
+  ).toHaveLength(1);
+});
+
+it("labels the reminder count as actionable when another task is blocked", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Review", "Build"] });
+  await agent.call({ action: "block", id: 1, reason: "Waiting" });
+  const requests = await work(agent, [writes(12)]);
+  expect(requests.at(-1)?.join("")).toContain("Actionable tasks still open: 1");
+});
+
 it("does not nudge when only blocked tasks remain", async () => {
   const agent = await start();
   await agent.call({ action: "add", tasks: ["Review"] });
   await agent.call({ action: "block", id: 1, reason: "Waiting for feedback" });
-  await work(agent, [commands(12)]);
+  await work(agent, [writes(12)]);
   expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
 });
 
@@ -778,7 +880,7 @@ it("gives a stale plan's active id and next action without a list call", async (
     tasks: ["Fix lint", "Run tests"],
   });
   await agent.call({ action: "start", id: 2 });
-  await work(agent, [commands(12)]);
+  await work(agent, [writes(12)]);
   const hint = agent.session.messages.findLast((m) => m.role === "custom");
   if (hint?.role !== "custom") throw new Error("Missing progress reminder");
   expect(hint.content).toContain("2 active: [CI] Fix lint");

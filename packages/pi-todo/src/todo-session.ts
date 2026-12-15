@@ -5,6 +5,12 @@ const titleSchema = Type.String({
   pattern: "^(?=.*\\S)[^\\p{Cc}\\p{Zl}\\p{Zp}]+$",
   maxLength: 160,
 });
+export const invalidTitle = "Provide a single-line title (1-160 characters).";
+
+export function validTitle(title: string | undefined): title is string {
+  return Value.Check(titleSchema, title);
+}
+
 const changes = Type.Array(
   Type.Object({
     id: Type.Integer({ minimum: 1 }),
@@ -87,25 +93,39 @@ export function openTasks(tasks: ReadonlyMap<number, Task>) {
   return next ? [active, next, ...rest] : [active, ...rest];
 }
 
+const fields: Record<Args["action"], string[]> = {
+  add: ["tasks", "phase"],
+  list: ["history", "offset"],
+  update: ["updates"],
+  start: ["id"],
+  done: ["id"],
+  cancel: ["id"],
+  rename: ["id", "title"],
+  block: ["id", "reason"],
+};
+
+function validateFields(args: Args) {
+  for (const [key, value] of Object.entries(args)) {
+    if (key !== "action" && value !== undefined && !fields[args.action].includes(key))
+      throw new Error(`Unexpected ${key} for ${args.action}.`);
+  }
+}
+
 export function update(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
-  if (args.updates && args.action !== "update")
-    throw new Error("Use action update for grouped changes.");
+  validateFields(args);
   if (args.action === "list") return args.history ? [...tasks.values()] : openTasks(tasks);
   if (args.action === "add") return batch(tasks, args);
   if (args.action === "update") return editBatch(tasks, args);
   return edit(tasks, args);
 }
 
-function editBatch(
-  tasks: ReadonlyMap<number, Task>,
-  { updates, id, title, reason, tasks: titles, phase }: Args,
-) {
-  if (!updates?.length || [id, title, reason, titles, phase].some((value) => value !== undefined))
-    throw new Error("Provide updates without single-task fields.");
+function editBatch(tasks: ReadonlyMap<number, Task>, { updates }: Args) {
+  if (!updates?.length) throw new Error("Provide updates.");
   const draft = new Map(tasks);
   const seen = new Set<number>();
   const changed = new Map<number, Task>();
   for (const change of updates) {
+    validateFields(change);
     if (seen.has(change.id)) throw new Error("Duplicate task id.");
     seen.add(change.id);
     for (const task of edit(draft, change)) {
@@ -119,11 +139,8 @@ function editBatch(
 function edit(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
   const task = args.id && tasks.get(args.id);
   if (!task || !isOpen(task)) throw new Error("Choose an open task id from todo list.");
-  if (args.title && args.action !== "rename") throw new Error("Use rename to change a title.");
-  if (args.reason && args.action !== "block") throw new Error("Use block to give a reason.");
   if (args.action === "rename") {
-    if (!Value.Check(titleSchema, args.title))
-      throw new Error("Provide a single-line title (1-160 characters).");
+    if (!validTitle(args.title)) throw new Error(invalidTitle);
     return [{ ...task, title: args.title }];
   }
   return transition(tasks, task, args);

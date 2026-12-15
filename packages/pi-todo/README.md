@@ -26,7 +26,7 @@ Use Node.js 22.19 or later and Pi 1.9.0 or later.
 
 1. Load the extension without another tool named `todo`.
 2. Ask Pi: "Reproduce the parser bug, fix it, and add a regression test."
-3. Optionally open `/todo` to change the plan.
+3. Optionally open `/todo` to change an open task. If a rename is invalid, correct the draft or cancel.
 
 ## Commands
 
@@ -42,17 +42,17 @@ Pi gives the model one tool, `todo`, and suggests using it for requested checkli
 
 If a request starts without open tasks, Pi can send one hidden reminder per branch. It waits for three rounds with at least one successful tool call each. Parallel calls count as one round. Using `todo` suppresses the reminder for that request. The reminder does not start a turn or force a plan.
 
-After 12 successful commands or edits (`bash`, `edit`, `write`, `ast_edit`, `eval`), Pi reminds the model about active and pending tasks. Each call counts, including calls in a batch. Reading the list restarts the interval. A task change or a new user request resets the two-reminder limit. Blocked tasks alone do not trigger reminders.
+After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. Shell and `eval` calls do not count. Reading the list restarts the interval. A task change or a new user request resets the two-reminder limit. Blocked tasks alone do not trigger reminders.
 
 The first task starts automatically. Completing, blocking or cancelling it moves focus to the next pending task in the same phase, then to the earliest pending task elsewhere. Starting a blocked task removes the reason. Cancelled tasks do not count as completed.
 
 Pi records only changed tasks in the session journal. Reloading or navigating the session tree replays the selected branch. Manual changes and open tasks after compaction reach the model without starting a new turn.
 
-The open list shows the active task first, then the task that will start next, even across phases. Progress reminders show up to two actionable tasks with IDs. After compaction, Pi sends the first two open tasks, the remaining count and a `todo list` offset if needed. Each `list` page uses at most 2,048 UTF-16 code units. Set `history: true` to include closed tasks.
+The open list shows the active task first, then the task that will start next, even across phases. Progress reminders show up to two actionable tasks with IDs. After compaction, Pi sends the first two open tasks, the remaining count and a reminder to run `todo list` from the beginning if needed. Each `list` page uses at most 2,048 UTF-16 code units. Set `history: true` to include closed tasks.
 
 ## Grouped updates and codemode
 
-Add or edit up to 64 tasks per call. Use `update` to apply changes in order with one journal write. Each ID can appear once. An invalid edit rejects the whole batch. The result includes automatic focus changes.
+Add or edit up to 64 tasks per call. Use `update` to apply changes in order with one journal write. Each ID can appear once. Use only the fields for the requested action. An unexpected field or invalid edit rejects the whole batch. The result includes automatic focus changes.
 
 ```js
 const { tasks } = await tools.todo({

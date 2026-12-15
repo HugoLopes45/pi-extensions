@@ -53,9 +53,11 @@ export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
   const [active, next] = open;
   let text = open.slice(0, 2).map(line).join("\n");
   if (active?.status === "active" && next?.status === "pending") {
-    text += `\nIf task ${active.id} is verified, pair todo {"action":"done","id":${active.id}} with the first real work tool for task ${next.id}. It activates automatically; no start or list call. Otherwise continue task ${active.id}.`;
+    text += `\nIf task ${active.id} is verified, pair todo {"action":"done","id":${active.id}} with the first real work tool for task ${next.id}. It activates automatically; no start call. Otherwise continue task ${active.id}.`;
   }
-  return open.length > 2 ? `${text}\n+${open.length - 2}: todo list offset=2` : text;
+  return open.length > 2
+    ? `${text}\n+${open.length - 2}: use todo list for current open work.`
+    : text;
 }
 
 export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<number, Task>) {
