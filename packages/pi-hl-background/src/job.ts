@@ -47,10 +47,22 @@ stop() {
   finish stopped
 }
 finish() {
+  wait "$reader" || set -- 125
+  unlink "$dir/pipe"
   printf '%s' "$1" > "$dir/pending" && mv "$dir/pending" "$dir/result"
   exit
 }
-"$5" -k 2 "$2" "$3" -c "$4" </dev/null > "$dir/output" 2>&1 &
+# Bound only the diagnostic stream. A file limit on the command would also cap downloads.
+mkfifo "$dir/pipe" || { printf 125 > "$dir/result"; exit 125; }
+{
+  if ! (ulimit -f 16384 && exec cat); then
+    [ "$(wc -c < "$dir/output")" -ge 16777216 ] || exit 125
+    printf '\\n[log truncated; final bytes follow]\\n'
+    tail -c 3800
+  fi
+} < "$dir/pipe" > "$dir/output" &
+reader=$!
+"$5" -k 2 "$2" "$3" -c "$4" </dev/null > "$dir/pipe" 2>&1 &
 child=$!
 trap stop INT HUP TERM
 wait "$child"

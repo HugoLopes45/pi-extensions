@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -21,7 +21,11 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
 import { it, expect, onTestFinished } from "vitest";
 
-async function start(afterSeconds = 30, manager = SessionManager.inMemory(import.meta.dirname)) {
+async function start(
+  afterSeconds = 30,
+  manager = SessionManager.inMemory(import.meta.dirname),
+  maxJobs = 16,
+) {
   const cwd = import.meta.dirname;
   const faux = fauxProvider({
     models: [{ id: "test", contextWindow: 32000, maxTokens: 4096 }],
@@ -33,7 +37,10 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
   });
   modelRuntime.registerNativeProvider(faux.provider);
   const settings = {
-    "pi-hl-background": { afterSeconds },
+    "pi-hl-background": {
+      afterSeconds,
+      ...(maxJobs === 16 ? {} : { maxJobs }),
+    },
     retry: { enabled: false },
     compaction: { keepRecentTokens: 100, reserveTokens: 1000 },
   };
@@ -83,6 +90,7 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
   initTheme("dark");
   const ui = session.extensionRunner.getUIContext();
   const notices: string[] = [];
+  const choices: string[] = [];
   let render: (width: number) => string[] = () => [];
   await session.bindExtensions({
     uiContext: {
@@ -91,7 +99,10 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
         notices.push(text);
       },
       select(_title, options) {
-        return Promise.resolve(options[0]);
+        return Promise.resolve(choices.shift() ?? options[0]);
+      },
+      confirm() {
+        return Promise.resolve(choices.shift() === "yes");
       },
       setWidget(_key, content) {
         if (typeof content !== "function") {
@@ -115,6 +126,7 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
     call,
     faux,
     notices,
+    choices,
     bashResults,
     close,
     widget: (width: number) => render(width),
@@ -210,6 +222,53 @@ it("preserves shell quotes and multiline scripts", async () => {
   const { call } = await start();
   expect(await call("bash", { command: "x='a ; b'\nprintf '%s' \"$x\"" })).toBe("a ; b");
 });
+it("limits explicit jobs before launch and frees capacity on exit", async () => {
+  const { call } = await start(30, undefined, 1);
+  await call("bash", { command: "sleep 3", background: true });
+  const second = await call("bash", {
+    command: "echo should-not-run",
+    background: true,
+  });
+  expect(second).toContain("limit");
+  expect(second).not.toContain("should-not-run");
+  expect(await call("bash", { command: "echo foreground" })).toContain("foreground");
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => call("background", { id: 1 })).toContain("stopped");
+  expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
+it("removes a finished log only after confirmation and preserves job numbers", async () => {
+  const { session, call, choices } = await start();
+  await call("bash", { command: "sleep 0.45; echo done", background: true });
+  await expect.poll(() => call("background", { id: 1 })).toContain("exit 0");
+  const path = (await call("background", { id: 1 })).split("\n")[0]?.split(" ").at(-1);
+  if (!path) throw new Error("Missing output path");
+  choices.push("#1 exit 0", "Remove", "no");
+  await session.prompt("/bg");
+  expect(existsSync(path)).toBe(true);
+  choices.push("#1 exit 0", "Remove", "yes");
+  await session.prompt("/bg");
+  expect(existsSync(path)).toBe(false);
+  await session.reload();
+  expect(await call("background", { id: 1 })).toContain("Unknown");
+  expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
+it("bounds the job log without losing the final diagnostic or exit code", async () => {
+  const { call } = await start();
+  await call("bash", {
+    command: "sleep 0.4; head -c 20000000 /dev/zero; echo end-of-log; exit 9",
+    background: true,
+  });
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 3500 }).toContain("exit 9");
+  const final = await call("background", { id: 1 });
+  expect(final).toContain("end-of-log");
+  const path = final.split("\n")[0]?.split(" ").at(-1);
+  if (!path) throw new Error("Missing log");
+  expect(statSync(path).size).toBeLessThan(17_000_000);
+  expect(final).toContain("truncated");
+});
+
 it("stops a selected job and rejects unknown ids", async () => {
   const { call } = await start();
   await call("bash", { command: "sleep 3; echo unwanted", background: true });

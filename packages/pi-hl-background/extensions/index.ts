@@ -10,15 +10,16 @@ import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-argume
 import { registerSteering, watchSteering } from "pi-hl-utils/steering";
 import { Type, type Static } from "typebox";
 
-import { start, backend, status, tail, foreground, owned, stop } from "../src/job.js";
+import { start, clean, backend, status, tail, foreground, owned, stop } from "../src/job.js";
 import { key as namespace, monitor } from "../src/monitor.js";
-const defaults = { afterSeconds: 30 };
+const defaults = { afterSeconds: 30, maxJobs: 16 };
 const config = defineLayeredSettings({
   namespace,
   label: "Background",
   defaults,
   schema: Type.Object(
     {
+      maxJobs: Type.Optional(Type.Integer({ minimum: 1, maximum: 64 })),
       afterSeconds: Type.Optional(Type.Number({ minimum: 0.01, maximum: 86400 })),
     },
     { additionalProperties: false },
@@ -49,6 +50,12 @@ class Promoted extends Error {
         "). Do not poll. Continue independent work. Use background for output or to stop this job.",
     );
   }
+}
+function shellOptions(commandPrefix: string | undefined, shellPath: string | undefined) {
+  return {
+    ...(commandPrefix ? { commandPrefix } : {}),
+    ...(shellPath ? { shellPath } : {}),
+  };
 }
 function message(text: string) {
   return { content: [{ type: "text" as const, text }], details: undefined };
@@ -155,7 +162,7 @@ export default function background(pi: ExtensionAPI) {
         background: Type.Optional(
           Type.Boolean({
             description:
-              "Start a long command in the background immediately. Use background to inspect the job.",
+              "Start a long command in the background after a brief startup check. Use background to inspect the job.",
           }),
         ),
       }),
@@ -163,7 +170,13 @@ export default function background(pi: ExtensionAPI) {
         const settings = pi.getSettings();
         const { shellPath, shellCommandPrefix } = settings;
         const raw = namespace in settings ? settings[namespace] : {};
-        const after = config.parseOptions(raw, "global").afterSeconds ?? defaults.afterSeconds;
+        const { afterSeconds: after, maxJobs } = {
+          ...defaults,
+          ...config.parseOptions(raw, "global"),
+        };
+        const full = !nested.has(id) && current.size() + pending.size >= maxJobs;
+        if (full && args.background)
+          throw new Error("Background job limit reached. Wait for a job to finish or stop one.");
         const operations: BashOperations = {
           async exec(command, cwd, opts) {
             const dir = start(session, command, cwd, opts, shellPath ?? "/bin/bash", timeout);
@@ -180,9 +193,8 @@ export default function background(pi: ExtensionAPI) {
           },
         };
         const tool = createBashToolDefinition(context.cwd, {
-          ...(shellCommandPrefix ? { commandPrefix: shellCommandPrefix } : {}),
-          ...(shellPath ? { shellPath } : {}),
-          ...(nested.has(id) ? {} : { operations }),
+          ...shellOptions(shellCommandPrefix, shellPath),
+          ...(nested.has(id) || full ? {} : { operations }),
         });
         try {
           return await tool.execute(id, args, signal, update, context);
@@ -204,11 +216,17 @@ export default function background(pi: ExtensionAPI) {
   function list() {
     return jobs.map((path, i) => "#" + (i + 1) + " " + (path ? status(path) : "unavailable"));
   }
-  function details(dir: string, fromAgent = false) {
+  function details(dir: string, id?: number) {
     const result = status(dir);
     const output = tail(dir);
-    if (fromAgent && result !== "running") observer?.seen(dir);
+    if (id && result !== "running") observer?.seen(dir, id);
     return result + " " + dir + "/output\n" + output;
+  }
+  function remove(dir: string, index: number, ctx: ExtensionContext) {
+    if (!owned(dir, ctx.sessionManager.getSessionId()) || status(dir) === "running") return;
+    observer?.seen(dir, index + 1);
+    clean(dir);
+    jobs[index] = undefined;
   }
   pi.registerCommand("bg", {
     description: "View background output or stop a running job",
@@ -220,16 +238,18 @@ export default function background(pi: ExtensionAPI) {
       }
       const selected = await ctx.ui.select("Background", rows);
       if (!selected) return;
-      const dir = jobs[rows.indexOf(selected)];
+      const index = rows.indexOf(selected);
+      const dir = jobs[index];
       if (!dir) return;
-      if (
-        status(dir) === "running" &&
-        (await ctx.ui.select(selected, ["Show output", "Stop"])) === "Stop"
-      ) {
-        if (await ctx.ui.confirm("Stop job?", selected)) stop(dir);
-        return;
+      const action = await ctx.ui.select(selected, [
+        "Show output",
+        status(dir) === "running" ? "Stop" : "Remove",
+      ]);
+      if (action === "Show output") ctx.ui.notify(details(dir));
+      if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
+      if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
+        remove(dir, index, ctx);
       }
-      ctx.ui.notify(details(dir));
     },
   });
   const tool = defineTool({
@@ -245,7 +265,7 @@ export default function background(pi: ExtensionAPI) {
       if (!dir && (id || cancel))
         throw new Error("Unknown background job. List jobs before selecting an id.");
       if (dir && cancel) stop(dir);
-      const text = dir ? details(dir, true) : list().join("\n") || "No background jobs";
+      const text = dir ? details(dir, id) : list().join("\n") || "No background jobs";
       return Promise.resolve(message(text));
     },
   });

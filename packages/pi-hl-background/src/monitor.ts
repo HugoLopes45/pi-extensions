@@ -61,7 +61,13 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   );
   let timer: NodeJS.Timeout | undefined;
   let revision = 0;
-  function seen(dir: string) {
+  function close(id: number) {
+    active.get(id)?.close();
+    active.delete(id);
+    render();
+  }
+  function seen(dir: string, id?: number) {
+    if (id !== undefined && active.has(id)) close(id);
     if (delivered.has(dir)) return;
     pi.appendEntry(reported, dir);
     delivered.add(dir);
@@ -110,13 +116,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   function track(dir: string, id: number, restored = false) {
     if (delivered.has(dir)) return;
     const started = revision;
-    function close() {
-      active.get(id)?.close();
-      active.delete(id);
-      render();
-    }
     function failed(error: unknown) {
-      close();
+      close(id);
       ctx.ui.notify(noticeText("Background", errorText(error)), "error");
     }
     function check() {
@@ -126,7 +127,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
           active.get(id)?.display.refresh();
           return;
         }
-        close();
+        close(id);
         if (delivered.has(dir)) return;
         if (result === "stopped") {
           seen(dir);
@@ -158,6 +159,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     check();
   }
   return {
+    size: () => active.size,
     seen,
     track,
     newPrompt() {

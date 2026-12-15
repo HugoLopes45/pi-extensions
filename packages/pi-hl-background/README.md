@@ -27,10 +27,10 @@ Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and a compatible `timeout` o
 
 ## Commands
 
-| Action | Result                                                                       |
-| ------ | ---------------------------------------------------------------------------- |
-| Alt+G  | Move the oldest pending foreground Bash call to the background.              |
-| `/bg`  | Select a job to inspect the last 4 KiB, find the full log or confirm a stop. |
+| Action | Result                                                                               |
+| ------ | ------------------------------------------------------------------------------------ |
+| Alt+G  | Move the oldest pending foreground Bash call to the background.                      |
+| `/bg`  | Read the last 4 KiB, stop a running job or remove a finished log after confirmation. |
 
 ## How it works
 
@@ -42,11 +42,11 @@ Pi groups nearby completions and skips notifications for stopped jobs or final r
 
 ## Settings
 
-Set the handoff delay in Pi settings. Use a number from 0.01 to 86400 seconds.
+Set `afterSeconds` from 0.01 to 86400 seconds and `maxJobs` from 1 to 64. Each direct Bash call reserves one slot until it exits. At capacity, explicit background requests fail before launch. Other calls use native synchronous Bash.
 
 ```json
 {
-  "pi-hl-background": { "afterSeconds": 30 }
+  "pi-hl-background": { "afterSeconds": 30, "maxJobs": 16 }
 }
 ```
 
@@ -55,7 +55,7 @@ A Bash timeout still applies from launch. For example, a 2400-second timeout doe
 ## Limits
 
 - Direct Bash calls incur tmux startup overhead and see the tmux environment. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
-- Job output stays in private `/tmp/hl-bg-*` directories. Logs may contain sensitive data and grow without a size limit. The operating system can remove them. Jobs do not survive a reboot.
+- Job output stays in private `/tmp/hl-bg-*` directories. Logs can contain sensitive data. Each log retains the first 16 MiB and, on overflow, a truncation marker and up to 3800 trailing bytes at completion. This limit does not apply to files the command writes. Remove old logs through `/bg`. The operating system can remove them. Jobs do not survive a reboot.
 - A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
 - This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.
 
