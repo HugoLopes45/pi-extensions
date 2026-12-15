@@ -12,7 +12,7 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 
 ## Why pi-hl-background
 
-- Send the current command to the background with Alt+G. The command keeps its original deadline and does not restart.
+- Send a running Bash command to the background with `/bg now`. The command keeps its original deadline and does not restart.
 - See elapsed time, progress and an estimated time remaining when the output provides enough percentage samples.
 - Resume the same saved Pi session to recover jobs and receive notices for commands that finished while Pi was closed.
 
@@ -26,14 +26,15 @@ Use Node.js 22.19 or later and the Node.js distribution of Pi 1.7.0 or later on 
 
 ## Commands
 
-| Action | Result                                                                               |
-| ------ | ------------------------------------------------------------------------------------ |
-| Alt+G  | Move the oldest pending foreground Bash call to the background.                      |
-| `/bg`  | Read the last 4 KiB, stop a running job or remove a finished log after confirmation. |
+| Action                    | Result                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| `/bg now`                 | Move the oldest pending direct Bash call to the background.                          |
+| Option+G (macOS) or Alt+G | Same as `/bg now` if the terminal sends Alt/Meta.                                    |
+| `/bg`                     | Read the last 4 KiB, stop a running job or remove a finished log after confirmation. |
 
 ## How it works
 
-The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. A detached Node worker loads the host Pi SDK once per session. Pi's `createLocalBashOperations()` runs each direct command, streams the output and handles timeouts and cancellation. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode use Pi's local Bash backend and stay synchronous.
+The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. A detached Node worker loads the host Pi SDK once per session. Pi's `createLocalBashOperations()` runs each direct command, streams the output and handles timeouts and cancellation. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode stay synchronous because scripts can depend on their output. Run long waits such as `gh pr checks --watch` directly with Bash and `background: true`.
 
 A priority message (steer) moves pending direct Bash calls to the background so Pi can act on the message. A follow-up waits. With `background: true`, Bash waits up to 150 ms for an immediate result before returning a job number. The handoff includes recent output, a log path and a reason: requested, threshold, shortcut or steer. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
 
