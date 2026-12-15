@@ -35,4 +35,6 @@ const [root, response, from, to] = process.argv.slice(2);
 if (root === undefined || response === undefined || from === undefined || to === undefined)
   throw new Error("usage: paused-apply.ts <root> <response> <from> <to>");
 const { applyWorkspaceEdit } = await import("../src/rename.ts");
-await applyWorkspaceEdit(JSON.parse(response), root, undefined, { from, to });
+await applyWorkspaceEdit(JSON.parse(response), root, undefined, {
+  move: { from, to },
+});

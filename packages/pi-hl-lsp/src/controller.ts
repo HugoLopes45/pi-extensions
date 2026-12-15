@@ -1266,14 +1266,11 @@ export class LspController {
     if (refused) return { ...route, outcome: "refused" as const, reason: refused };
     const request = () =>
       instance.client.request("textDocument/rename", { textDocument, position, newName }, deadline);
-    const applied = await applyWorkspaceEdit(
-      await request(),
-      await this.root(),
-      document,
-      undefined,
-      this.confirmEdit(instance, deadline, request),
-      "rename",
-    );
+    const applied = await applyWorkspaceEdit(await request(), await this.root(), document, {
+      signal: deadline,
+      refresh: this.confirmEdit(instance, deadline, request),
+      operation: "rename",
+    });
     if (applied.outcome !== "written") return { ...route, ...applied };
     return {
       ...route,
@@ -1304,7 +1301,7 @@ export class LspController {
     );
     if (edits === null || (Array.isArray(edits) && edits.length === 0))
       return { outcome: "unchanged" };
-    const applied = await applyTextEdits(edits, await this.root(), document);
+    const applied = await applyTextEdits(edits, await this.root(), document, signal);
     if (applied.outcome !== "written") return { outcome: "skipped", reason: applied.reason };
     return {
       outcome: "formatted",
@@ -1365,13 +1362,11 @@ export class LspController {
       const edit = await instance.client.request("workspace/willRenameFiles", { files }, deadline);
       return edit === null ? {} : edit;
     };
-    const applied = await applyWorkspaceEdit(
-      await request(),
-      root,
-      document,
+    const applied = await applyWorkspaceEdit(await request(), root, document, {
       move,
-      this.confirmEdit(instance, deadline, request),
-    );
+      signal: deadline,
+      refresh: this.confirmEdit(instance, deadline, request),
+    });
     if (applied.outcome !== "written") return { ...route, ...applied };
     const reason = await unsynced(async () => {
       if (capabilities.workspace?.fileOperations?.didRename)
@@ -1523,13 +1518,10 @@ export class LspController {
           : next,
       );
     };
-    const applied = await applyWorkspaceEdit(
-      edit,
-      await this.root(),
-      listed.document,
-      undefined,
-      this.confirmEdit(listed.instance, deadline, refresh),
-    );
+    const applied = await applyWorkspaceEdit(edit, await this.root(), listed.document, {
+      signal: deadline,
+      refresh: this.confirmEdit(listed.instance, deadline, refresh),
+    });
     if (applied.outcome !== "written") return { ...listed.route, ...applied };
     return {
       ...listed.route,
