@@ -40,7 +40,7 @@
     "@types/node": "^26.6.11",
     "@vscode/debugprotocol": "^1.68.0",
     "fast-check": "^4.11.0",
-    "typebox": "^1.4.3",
+    "typebox": "^1.4.8",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
