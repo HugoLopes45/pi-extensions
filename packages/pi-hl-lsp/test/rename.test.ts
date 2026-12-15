@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import type * as fsPromises from "node:fs/promises";
-import { chmod, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished, vi } from "vitest";
 
 import { applyWorkspaceEdit, moveFile, recoverInterruptedEdits } from "../src/rename.js";
@@ -22,6 +22,8 @@ const links = vi.hoisted(() => ({
   atMove: undefined as string | undefined,
   completedJournal: undefined as string | undefined,
   noLinks: false,
+  cancelAfterJournal: undefined as AbortController | undefined,
+  cancelAfterPublish: undefined as AbortController | undefined,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fsPromises>();
@@ -38,11 +40,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         links.atReplace = undefined;
       }
       await actual.rename(from, to);
+      if (to.endsWith(".json")) links.cancelAfterJournal?.abort();
       if (from === links.atPublish) await actual.writeFile(from, "competing save");
       if (links.afterJournal && to.endsWith(".json"))
         await actual.writeFile(links.afterJournal, "editor save");
     },
     link: async (from: string, to: string) => {
+      if (to.endsWith("index.ts")) links.cancelAfterPublish?.abort();
       if (links.noLinks) throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
       if (links.atMove === from) {
         await actual.link(from, to);
@@ -92,6 +96,8 @@ it("keeps every original path on a filesystem without hard links", async () => {
   const result = await applyWorkspaceEdit(response, root, undefined);
   expect(result.outcome).not.toBe("written");
   expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+  expect(await readdir(join(getAgentDir(), "hl-lsp", "recovery"))).toEqual([]);
+  expect(await readdir(join(getAgentDir(), "hl-lsp", "journal"))).toHaveLength(1);
 });
 
 it("does not unlink a replacement source after linking a move", async () => {
@@ -123,13 +129,77 @@ it("keeps a save made after planning and reports the retained journal", async ()
   expect(await readdir(join(agentDir, "hl-lsp", "journal"))).toHaveLength(1);
 });
 
+it("cancels a queued move before creating directories or a journal", async () => {
+  const root = await directory();
+  const agent = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const move = { from: join(root, "a.ts"), to: join(root, "sub", "b.ts") };
+  await writeFile(move.from, "original");
+  const controller = new AbortController();
+  await withFileMutationQueue(move.to, async () => {
+    const result = applyWorkspaceEdit({}, root, undefined, {
+      move,
+      signal: controller.signal,
+    });
+    await withFileMutationQueue(join(root, "barrier"), async () => {});
+    controller.abort();
+    await expect(
+      Promise.race([result, new Promise((resolve) => setImmediate(resolve, "still waiting"))]),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    await withFileMutationQueue(move.from, async () => {});
+  });
+  await withFileMutationQueue(move.to, async () => {});
+  expect(await readdir(root)).toEqual(["a.ts"]);
+  expect(await readFile(move.from, "utf8")).toBe("original");
+  expect(await readdir(agent)).toEqual([]);
+});
+
+it("cancels after journal preparation without publishing or leaving a recovery notice", async () => {
+  const root = await directory();
+  const agent = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  const controller = new AbortController();
+  links.cancelAfterJournal = controller;
+  onTestFinished(() => {
+    links.cancelAfterJournal = undefined;
+    vi.unstubAllEnvs();
+  });
+  const response = await twoFiles(root);
+  await expect(
+    applyWorkspaceEdit(response, root, undefined, {
+      signal: controller.signal,
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+  expect(await readdir(join(agent, "hl-lsp", "journal"))).toEqual([]);
+  expect(await readdir(join(agent, "hl-lsp", "recovery"))).toEqual([]);
+});
+
+it("finishes an edit when cancelled after the first displacement", async () => {
+  const root = await directory();
+  const controller = new AbortController();
+  links.cancelAfterPublish = controller;
+  onTestFinished(() => {
+    links.cancelAfterPublish = undefined;
+  });
+  const result = await applyWorkspaceEdit(await twoFiles(root), root, undefined, {
+    signal: controller.signal,
+  });
+  expect(controller.signal.aborted).toBe(true);
+  expect(result.outcome).toBe("written");
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(renamed);
+});
+
 it("does not create directories for a refused move", async () => {
   const root = await directory();
   const response = await twoFiles(root);
   const from = join(root, "index.ts");
   const move = { from, to: join(root, "missing", "new.ts") };
   const synced = { file: from, version: 1, text: "outdated" };
-  expect(await applyWorkspaceEdit(response, root, synced, move)).toMatchObject({
+  expect(await applyWorkspaceEdit(response, root, synced, { move })).toMatchObject({
     outcome: "refused",
   });
   expect(await readdir(root)).toEqual(["index.ts", "other.ts"]);
@@ -138,7 +208,9 @@ it("does not create directories for a refused move", async () => {
 it("refuses a changed workspace response before applying either edit", async () => {
   const root = await directory();
   const response = await twoFiles(root);
-  const result = await applyWorkspaceEdit(response, root, undefined, undefined, async () => ({}));
+  const result = await applyWorkspaceEdit(response, root, undefined, {
+    refresh: async () => ({}),
+  });
   expect(result).toMatchObject({ outcome: "refused" });
   expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
 });
@@ -148,7 +220,7 @@ it.each(["from", "to"] as const)("queues a move without edits behind its %s path
   const move = { from: join(root, "a.ts"), to: join(root, "b.ts") };
   await writeFile(move.from, "old");
   const pending = await withFileMutationQueue(move[key], async () => {
-    const result = applyWorkspaceEdit({}, root, undefined, move);
+    const result = applyWorkspaceEdit({}, root, undefined, { move });
     await delay(100);
     expect(await readdir(root)).toEqual(["a.ts"]);
     return { result };
@@ -453,7 +525,7 @@ it("keeps an intervening editor save and the journal when a move fails", async (
     Object.assign(links, { failure: undefined, editorSave: undefined });
     vi.unstubAllEnvs();
   });
-  const outcome = await applyWorkspaceEdit(response, root, undefined, move);
+  const outcome = await applyWorkspaceEdit(response, root, undefined, { move });
   expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(["editor save", renamed[1]]);
   expect(outcome.outcome).toBe("failed");
   const journalDir = join(agentDir, "hl-lsp", "journal");
@@ -477,6 +549,80 @@ it("refuses an edit of a read-only file before writing any file", async () => {
     reason: "other.ts is read-only",
   });
   expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+});
+
+async function recoveryDirectory(home?: string) {
+  const agent = home ?? (await directory());
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  return join(agent, "hl-lsp", "recovery");
+}
+
+it("retains a save through an old handle after the edit returns", async () => {
+  const root = await directory();
+  const recovery = await recoveryDirectory();
+  const response = await twoFiles(root);
+  const file = join(root, "index.ts");
+  const handle = await open(file, "r+");
+  try {
+    expect((await applyWorkspaceEdit(response, root, undefined)).outcome).toBe("written");
+    await handle.truncate(0);
+    await handle.writeFile("late save");
+    await handle.sync();
+    expect((await handle.stat()).nlink).toBeGreaterThan(0);
+  } finally {
+    await handle.close();
+  }
+  expect(await readdir(root)).toEqual(["index.ts", "other.ts"]);
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(renamed);
+  const slot = join(recovery, "0");
+  expect((await stat(slot)).mode & 0o777).toBe(0o700);
+  const backups = (await readdir(slot)).filter((name) => name.endsWith(".bak")).toSorted();
+  expect(await filesIn(slot, backups)).toEqual(["late save", originals[1]]);
+  expect(JSON.parse(await readFile(join(slot, "paths.json"), "utf8"))).toEqual(
+    Object.fromEntries(backups.map((name, i) => [name, i === 0 ? file : join(root, "other.ts")])),
+  );
+});
+
+it("reserves the last recovery slot only once without evicting older saves", async () => {
+  const recovery = await recoveryDirectory();
+  await mkdir(recovery, { recursive: true });
+  await Promise.all(Array.from({ length: 255 }, (_, i) => mkdir(join(recovery, String(i)))));
+  const prior = join(recovery, "0", "0.bak");
+  await writeFile(prior, "prior save");
+  const results = await Promise.all(
+    [0, 1].map(async () => {
+      const root = await directory();
+      const result = await applyWorkspaceEdit(await twoFiles(root), root, undefined);
+      return [result.outcome, await filesIn(root, ["index.ts", "other.ts"])];
+    }),
+  );
+  expect(results).toContainEqual(["written", renamed]);
+  expect(results).toContainEqual(["refused", originals]);
+  expect(await readFile(prior, "utf8")).toBe("prior save");
+});
+
+it("refuses recovery inside the project before creating any files", async () => {
+  const root = await directory();
+  await recoveryDirectory(root);
+  const result = await applyWorkspaceEdit(await twoFiles(root), root, undefined);
+  expect(result.outcome).toBe("refused");
+  expect(await readdir(root)).toEqual(["index.ts", "other.ts"]);
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual(originals);
+});
+
+it("refuses an oversized recovery batch before editing its first file", async () => {
+  const root = await directory();
+  await recoveryDirectory();
+  const response = await twoFiles(root);
+  const large = originals[1] + " ".repeat(4 * 1024 * 1024);
+  await writeFile(join(root, "other.ts"), large);
+  const result = await applyWorkspaceEdit(response, root, undefined);
+  expect(result.outcome).toBe("refused");
+  expect(result).toHaveProperty("reason", expect.stringContaining("4 MiB"));
+  expect(await filesIn(root, ["index.ts", "other.ts"])).toEqual([originals[0], large]);
 });
 
 it("keeps the permissions of an edited file", async () => {
@@ -518,10 +664,11 @@ it("names the exact backup to recover when interrupted before publication", asyn
   const { child, exited } = await pausedApply(root, "backup");
   child.kill("SIGKILL");
   await exited;
-  const backup = (await readdir(root)).find((name) => name.endsWith(".bak"));
-  if (!backup) throw new Error("Missing displaced file");
   const original = join(root, "index.ts");
-  const saved = join(root, backup);
+  const slot = join(getAgentDir(), "hl-lsp", "recovery", "0");
+  const backup = (await readdir(slot)).find((name) => name.endsWith(".bak"));
+  if (!backup) throw new Error("Missing displaced file");
+  const saved = join(slot, backup);
   const [note] = await recoverInterruptedEdits();
   expect(note).toContain(`${original} was moved to ${saved}`);
   expect(await readFile(saved, "utf8")).toBe(originals[0]);
