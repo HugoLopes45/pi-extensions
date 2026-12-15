@@ -382,8 +382,8 @@ importers:
         specifier: ^26.6.11
         version: 26.6.11
       typebox:
-        specifier: ^1.4.3
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
