@@ -41,21 +41,31 @@ export function planMaintenance(input: MaintenanceInput): MaintenancePlan {
   if (input.tokens <= input.threshold) return unchanged;
 
   const stale = options.supersedeReads ? supersededReads(input.entries, input.edited) : [];
-  const afterStale = applyEdits(input.entries, stale);
-
-  const edited = new Set([...input.edited, ...stale.map((edit) => edit.targetId)]);
-  const pruned = options.prune.enabled ? pruneToolOutputs(afterStale, edited, options.prune) : [];
-  const afterPrune = applyEdits(afterStale, pruned);
-  const shaken = options.shake ? shake(afterPrune, options.shake) : [];
-  const reducedTokens = contextTokens(projectedMessages(applyEdits(afterPrune, shaken)));
-  if (reducedTokens <= input.threshold * options.progressRatio) {
-    const edits = latestPerTarget([...stale, ...pruned, ...shaken]);
-    return edits.length > 0 ? { edits, tokens: reducedTokens } : unchanged;
+  const afterStale = applyIfNeeded(input.entries, stale);
+  let pruned: Edit[] = [];
+  if (options.prune.enabled) {
+    const edited = stale.length
+      ? new Set([...input.edited, ...stale.map((edit) => edit.targetId)])
+      : input.edited;
+    pruned = pruneToolOutputs(afterStale, edited, options.prune);
   }
-  // Compaction runs next. Stale edits only shrink what it has to summarize.
+  const afterPrune = applyIfNeeded(afterStale, pruned);
+  const shaken = options.shake ? shake(afterPrune, options.shake) : [];
+  if (pruned.length || shaken.length) {
+    const reduced = applyIfNeeded(afterPrune, shaken);
+    const reducedTokens = contextTokens(projectedMessages(reduced));
+    if (reducedTokens <= input.threshold * options.progressRatio) {
+      return { edits: latestPerTarget([...stale, ...pruned, ...shaken]), tokens: reducedTokens };
+    }
+  }
+  // Keep superseded reads out of the summary even when other edits save too little.
   return stale.length > 0
     ? { edits: stale, tokens: contextTokens(projectedMessages(afterStale)) }
     : unchanged;
+}
+
+function applyIfNeeded(entries: readonly ProjectedSessionEntry[], edits: readonly Edit[]) {
+  return edits.length ? applyEdits(entries, edits) : entries;
 }
 
 function latestPerTarget(edits: readonly Edit[]): Edit[] {

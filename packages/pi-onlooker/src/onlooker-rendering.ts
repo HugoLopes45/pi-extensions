@@ -424,12 +424,11 @@ export function onlookerFooterText(
   theme: Pick<Theme, "fg">,
 ): string | undefined {
   if (!root || root.state === "disabled" || root.state === "private") return undefined;
-  const paused = root.state === "paused";
-  const busy = root.state === "reviewing" || root.state === "consulting";
-  const mark = paused ? "warning" : busy ? "active" : "idle";
+  const mark = root.state === "armed" ? "idle" : stateMarkKind[root.state];
   const model = root.effectiveModel?.slice(root.effectiveModel.indexOf("/") + 1);
   return `${statusMark(theme, mark)}  ${joinInline(theme, [
     theme.fg("dim", root.name ?? "onlooker"),
+    root.state === "armed" ? undefined : root.state,
     model === undefined ? undefined : displayText(model),
   ])}`;
 }

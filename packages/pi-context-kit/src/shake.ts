@@ -49,11 +49,13 @@ export function shake(entries: readonly ProjectedSessionEntry[], options: ShakeO
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (!entry) continue;
-    const isProtected = seen < options.protectTokens;
-    for (const message of entry.messages) {
-      if (message.role !== "system") seen += messageTokens(message);
+    if (seen < options.protectTokens) {
+      for (const message of entry.messages) {
+        if (message.role !== "system") seen += messageTokens(message);
+      }
+      continue;
     }
-    const edit = isProtected ? undefined : shakeEdit(entry, options);
+    const edit = shakeEdit(entry, options);
     if (!edit) continue;
     savings += edit.saved;
     edits.push(edit.edit);
@@ -104,6 +106,10 @@ function shakeContent(
 }
 
 function elideBlocks(text: string, id: string, minTokens: number): string {
+  if (Math.ceil(text.length / 4) < minTokens) return text;
+  BLOCK_START.lastIndex = 0;
+  const first = BLOCK_START.exec(text);
+  if (!first) return text;
   const lastCloser = new Map(
     Array.from(text.matchAll(CLOSE_TAG), (match) => [match[1], match.index]),
   );
@@ -111,8 +117,7 @@ function elideBlocks(text: string, id: string, minTokens: number): string {
   let result = "";
   let copied = 0;
   let lineEnd = -1;
-  BLOCK_START.lastIndex = 0;
-  for (let start = BLOCK_START.exec(text); start; start = BLOCK_START.exec(text)) {
+  for (let start: RegExpExecArray | null = first; start; start = BLOCK_START.exec(text)) {
     // Reused for every opener on the line, so many openers on one long line stay linear.
     if (lineEnd < start.index) {
       const next = text.indexOf("\n", start.index);

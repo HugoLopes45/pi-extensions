@@ -138,7 +138,7 @@ describe("Onlooker footer", () => {
     expect(statuses.at(-1)).toBe("○  Inspector gadget · model");
     await session.prompt("Complete a task");
     await reviewStarted.promise;
-    expect(statuses).toContain("●  Inspector gadget · model");
+    expect(statuses).toContain("●  Inspector gadget · reviewing · model");
     releaseReview.resolve();
     await expect.poll(() => statuses.at(-1)).toBe("○  Inspector gadget · model");
     await session.prompt("/onlooker off");
