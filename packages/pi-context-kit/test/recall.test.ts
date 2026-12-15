@@ -45,6 +45,9 @@ describe("searchEntries", () => {
     expect(await searchEntries(branch, options)).toBe(
       `${result} toolResult bash: [bash result] MARKER\n${user} user: Keep MARKER\n[4 matches. Use offset=2 for more.]`,
     );
+    expect(await searchEntries(branch, { ...options, offset: 1 })).toBe(
+      `${user} user: Keep MARKER\n${newer} toolResult recall: [recall result] MARKER copy\n[4 matches. Use offset=3 for more.]`,
+    );
     expect(await searchEntries(branch, { ...options, offset: 2 })).toBe(
       `${newer} toolResult recall: [recall result] MARKER copy\n${older} toolResult recall: [recall result] MARKER copy`,
     );
