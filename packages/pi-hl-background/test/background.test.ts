@@ -1,0 +1,433 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, statSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  InMemoryCredentialStore,
+  InMemoryModelsStore,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  initTheme,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
+import { it, expect, onTestFinished } from "vitest";
+
+async function start(
+  afterSeconds = 30,
+  manager = SessionManager.inMemory(import.meta.dirname),
+  maxJobs = 16,
+) {
+  const cwd = import.meta.dirname;
+  const faux = fauxProvider({
+    models: [{ id: "test", contextWindow: 32000, maxTokens: 4096 }],
+  });
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsStore: new InMemoryModelsStore(),
+    modelsPath: null,
+  });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const settings = {
+    "pi-hl-background": {
+      afterSeconds,
+      ...(maxJobs === 16 ? {} : { maxJobs }),
+    },
+    retry: { enabled: false },
+    compaction: { keepRecentTokens: 100, reserveTokens: 1000 },
+  };
+  const settingsManager = SettingsManager.inMemory(settings);
+  const bashResults: unknown[] = [];
+  const resourceLoader = new DefaultResourceLoader({
+    cwd,
+    agentDir: cwd,
+    settingsManager,
+    noExtensions: true,
+    extensionFactories: [
+      (pi) => {
+        pi.on("tool_result", (event) => {
+          if (event.toolName === "bash") bashResults.push(event.structuredContent);
+        });
+      },
+    ],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    additionalExtensionPaths: [resolve(import.meta.dirname, "../extensions/index.ts")],
+  });
+  await resourceLoader.reload();
+  expect(resourceLoader.getExtensions().errors).toEqual([]);
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir: cwd,
+    model: faux.getModel(),
+    modelRuntime,
+    resourceLoader,
+    settingsManager,
+    sessionManager: manager,
+    tools: ["bash", "background"],
+  });
+  let closed = false;
+  async function close() {
+    if (closed) return;
+    closed = true;
+    await session.extensionRunner.emit({
+      type: "session_shutdown",
+      reason: "quit",
+    });
+    session.dispose();
+  }
+  onTestFinished(close);
+  initTheme("dark");
+  const ui = session.extensionRunner.getUIContext();
+  const notices: string[] = [];
+  const choices: string[] = [];
+  let render: (width: number) => string[] = () => [];
+  await session.bindExtensions({
+    uiContext: {
+      ...ui,
+      notify(text) {
+        notices.push(text);
+      },
+      select(_title, options) {
+        return Promise.resolve(choices.shift() ?? options[0]);
+      },
+      confirm() {
+        return Promise.resolve(choices.shift() === "yes");
+      },
+      setWidget(_key, content) {
+        if (typeof content !== "function") {
+          render = () => [];
+          return;
+        }
+        const component = content(createMenuTui().tui, ui.theme);
+        render = (width) => component.render(width).map(stripTerminalSequences);
+      },
+    },
+  });
+  async function call(name: string, args: Parameters<typeof fauxToolCall>[1]) {
+    faux.setResponses([fauxAssistantMessage(fauxToolCall(name, args)), fauxAssistantMessage("ok")]);
+    await session.prompt("Run command");
+    const result = session.messages.at(-2);
+    if (result?.role !== "toolResult") throw new Error("Missing tool result");
+    return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+  }
+  return {
+    session,
+    call,
+    faux,
+    notices,
+    choices,
+    bashResults,
+    close,
+    widget: (width: number) => render(width),
+  };
+}
+
+async function interrupt(behavior: "steer" | "followUp") {
+  const { session, faux, bashResults } = await start();
+  const ready = Promise.withResolvers<void>();
+  session.subscribe((event) => {
+    if (
+      event.type === "tool_execution_update" &&
+      JSON.stringify(event.partialResult).includes("working")
+    )
+      ready.resolve();
+  });
+  faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall("bash", {
+        command: "echo working; sleep 1; echo finished",
+      }),
+    ),
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("done"),
+  ]);
+  const run = session.prompt("run");
+  await ready.promise;
+  await session.prompt("new task", { streamingBehavior: behavior });
+  await run;
+  const result = session.messages.find((m) => m.role === "toolResult");
+  if (result?.role !== "toolResult") throw new Error("Missing tool result");
+  return { result, bashResults };
+}
+it("keeps foreground Bash synchronous for a follow-up", async () => {
+  const { result } = await interrupt("followUp");
+  expect(JSON.stringify(result.content)).toContain("finished");
+  expect(JSON.stringify(result.content)).not.toContain("Background");
+});
+it("hands foreground Bash off immediately for a steer", async () => {
+  const { result, bashResults } = await interrupt("steer");
+  expect(bashResults[0]).toMatchObject({
+    background: { id: 1, reason: "steer" },
+  });
+  expect(JSON.stringify(result.content)).toContain("working");
+  expect(JSON.stringify(result.content)).not.toContain("finished");
+});
+
+it("returns fast failures without creating a job or another turn", async () => {
+  const { call } = await start();
+  const result = await call("bash", {
+    command: "echo failed; exit 7",
+    background: true,
+  });
+  expect(result).toContain("failed");
+  expect(result).toContain("code 7");
+  expect(await call("background", {})).toContain("No background jobs");
+});
+
+it("avoids a second notice for a result already inspected by the agent", async () => {
+  const { session, call } = await start();
+  await call("bash", { command: "sleep 0.6; echo result", background: true });
+  await expect.poll(() => call("background", { id: 1 }), { interval: 20 }).toContain("exit 0");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(0);
+});
+
+it("hands off once without replacing the shell deadline", async () => {
+  const { call } = await start(0.1);
+  expect(await call("bash", { command: "echo once; sleep 6", timeout: 0.7 })).toContain(
+    "Background #1",
+  );
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 3000 }).toContain("exit 124");
+  expect((await call("background", { id: 1 })).match(/once/g)).toHaveLength(1);
+});
+
+it("recovers a running job on reload", async () => {
+  const { session, call } = await start();
+  await call("bash", { command: "sleep 0.6; echo resumed", background: true });
+  await session.reload();
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 2500 }).toContain("resumed");
+});
+
+it("stops the entire job even when it ignores TERM", async () => {
+  const { call } = await start();
+  await call("bash", {
+    command: "trap '' TERM; echo active; sleep 6; echo unexpected",
+    background: true,
+  });
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 1500 }).toContain("stopped");
+});
+it("preserves shell quotes and multiline scripts", async () => {
+  const { call } = await start();
+  expect(await call("bash", { command: "x='a ; b'\nprintf '%s' \"$x\"" })).toBe("a ; b");
+});
+it("limits explicit jobs before launch and frees capacity on exit", async () => {
+  const { call } = await start(30, undefined, 1);
+  await call("bash", { command: "sleep 3", background: true });
+  const second = await call("bash", {
+    command: "echo should-not-run",
+    background: true,
+  });
+  expect(second).toContain("limit");
+  expect(second).not.toContain("should-not-run");
+  expect(await call("bash", { command: "echo foreground" })).toContain("foreground");
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => call("background", { id: 1 })).toContain("stopped");
+  expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
+it("removes a finished log only after confirmation and preserves job numbers", async () => {
+  const { session, call, choices } = await start();
+  await call("bash", { command: "sleep 0.45; echo done", background: true });
+  await expect.poll(() => call("background", { id: 1 })).toContain("exit 0");
+  const path = (await call("background", { id: 1 })).split("\n")[0]?.split(" ").at(-1);
+  if (!path) throw new Error("Missing output path");
+  choices.push("#1 exit 0", "Remove", "no");
+  await session.prompt("/bg");
+  expect(existsSync(path)).toBe(true);
+  choices.push("#1 exit 0", "Remove", "yes");
+  await session.prompt("/bg");
+  expect(existsSync(path)).toBe(false);
+  await session.reload();
+  expect(await call("background", { id: 1 })).toContain("Unknown");
+  expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
+it("bounds the job log without losing the final diagnostic or exit code", async () => {
+  const { call } = await start();
+  await call("bash", {
+    command: "sleep 0.4; head -c 20000000 /dev/zero; echo end-of-log; exit 9",
+    background: true,
+  });
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 3500 }).toContain("exit 9");
+  const final = await call("background", { id: 1 });
+  expect(final).toContain("end-of-log");
+  const path = final.split("\n")[0]?.split(" ").at(-1);
+  if (!path) throw new Error("Missing log");
+  expect(statSync(path).size).toBeLessThan(17_000_000);
+  expect(final).toContain("truncated");
+});
+
+it("stops a selected job and rejects unknown ids", async () => {
+  const { call } = await start();
+  await call("bash", { command: "sleep 3; echo unwanted", background: true });
+  expect(await call("background", { id: 2, stop: true })).toContain("Unknown");
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 1500 }).toContain("stopped");
+});
+
+it("wakes idle Pi once with the actual result", async () => {
+  const { session, call, faux } = await start();
+  await call("bash", {
+    command: "sleep 0.3; echo collected",
+    background: true,
+  });
+  faux.setResponses([fauxAssistantMessage("acknowledged")]);
+  await expect
+    .poll(() => JSON.stringify(session.messages.at(-1)), { timeout: 1800 })
+    .toContain("acknowledged");
+  const notices = session.messages.filter((m) => m.role === "custom");
+  expect(notices).toHaveLength(1);
+  expect(JSON.stringify(notices)).toContain("exit 0");
+});
+
+it("keeps ids stable when an earlier log is unavailable", async () => {
+  const { session, call } = await start();
+  session.sessionManager.appendCustomEntry("pi-hl-background", "/tmp/not-an-owned-job");
+  await session.reload();
+  expect(await call("bash", { command: "sleep 0.6; echo second", background: true })).toContain(
+    "Background #2",
+  );
+  expect(await call("background", { id: 1 })).toContain("Unknown");
+});
+
+it("preserves the Pi session and terminal environment without starting tmux", async () => {
+  const { session, call } = await start();
+  const reply = await call("bash", {
+    command: 'printf "%s:%s" "$PI_SESSION_ID" "$TMUX"',
+  });
+  expect(reply).toBe(session.sessionManager.getSessionId() + ":" + (process.env.TMUX ?? ""));
+});
+it("distinguishes a command returning 124 from a deadline", async () => {
+  const { call } = await start();
+  expect(await call("bash", { command: "exit 124", timeout: 3 })).toContain("exited with code 124");
+});
+it("rejects invalid timeouts before launching a job", async () => {
+  const { call } = await start();
+  const reply = await call("bash", {
+    command: "echo should-not-run",
+    timeout: 0,
+    background: true,
+  });
+  expect(reply).toContain("Invalid timeout");
+  expect(reply).not.toContain("exited with code");
+  expect(await call("background", {})).toBe("No background jobs");
+});
+it("recovers after the detached worker exits", async () => {
+  const { call } = await start();
+  const parent = Number(await call("bash", { command: "echo $PPID" }));
+  if (!Number.isSafeInteger(parent) || parent <= 1 || parent === process.pid)
+    throw new Error("Missing worker pid");
+  const owner = execFileSync("ps", ["-o", "ppid=", "-p", String(parent)], {
+    encoding: "utf8",
+  });
+  if (Number(owner) !== process.pid) throw new Error("Not our test worker");
+  process.kill(parent, "SIGKILL");
+  await expect
+    .poll(() => call("bash", { command: "echo recovered" }), { timeout: 2500 })
+    .toContain("recovered");
+});
+it("cleans foreground files after cancellation", async () => {
+  const { session, faux } = await start();
+  const ready = Promise.withResolvers<void>();
+  session.subscribe((event) => {
+    if (
+      event.type === "tool_execution_update" &&
+      JSON.stringify(event.partialResult).includes("running")
+    )
+      ready.resolve();
+  });
+  const key = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const dirs = () => readdirSync("/tmp").filter((name) => name.startsWith("hl-bg-" + key + "-"));
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bash", { command: "echo running; sleep 4" })),
+    fauxAssistantMessage("ok"),
+  ]);
+  const run = session.prompt("Run command");
+  await ready.promise;
+  expect(dirs()).toHaveLength(1);
+  await session.abort();
+  await run;
+  await expect.poll(dirs, { timeout: 1000 }).toEqual([]);
+});
+
+it("shows progress and opens the selected output from /bg", async () => {
+  const { call, session, widget, notices } = await start();
+  await call("bash", {
+    command: "echo 'progress 35%'; sleep 3",
+    background: true,
+  });
+  await expect.poll(() => widget(60).join(" ")).toContain("35%");
+  expect(widget(10).every((row) => visibleWidth(row) <= 10)).toBe(true);
+  await session.prompt("/bg");
+  expect(notices.join(" ")).toContain("progress 35%");
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => widget(60)).toEqual([]);
+});
+
+it("reports jobs completed while Pi was closed on resume", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "hl-background-test-"));
+  const manager = SessionManager.create(import.meta.dirname, dir);
+  const first = await start(30, manager);
+  await first.call("bash", {
+    command: "sleep 0.3; echo offline",
+    background: true,
+  });
+  const file = manager.getSessionFile();
+  if (!file) throw new Error("Missing session file");
+  await first.close();
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  const next = await start(30, SessionManager.open(file, dir));
+  expect(next.notices.join(" ")).toContain("Background #1: exit 0");
+  expect(await next.call("background", { id: 1 })).toContain("offline");
+});
+
+it("offers Alt G for manual handoff without taking word left", async () => {
+  const { session, call } = await start();
+  const runner = session.extensionRunner;
+  const keys = runner.getShortcuts({});
+  expect(keys.has("alt+b")).toBe(false);
+  const shortcut = keys.get("alt+g");
+  if (!shortcut) throw new Error("Missing shortcut");
+  const ready = Promise.withResolvers<void>();
+  session.subscribe((event) => {
+    if (
+      event.type === "tool_execution_update" &&
+      JSON.stringify(event.partialResult).includes("ready")
+    )
+      ready.resolve();
+  });
+  const result = call("bash", { command: "echo ready; sleep 2" });
+  await ready.promise;
+  await shortcut.handler(runner.createContext());
+  expect(await result).toContain("Background #1");
+  await call("background", { id: 1, stop: true });
+});
+
+it("returns a job before a command finishes and retrieves its real exit status", async () => {
+  const { call } = await start();
+  const reply = await call("bash", {
+    command: "sleep 0.6; echo finished; exit 7",
+    background: true,
+  });
+  expect(reply).toContain("Background #1");
+  expect(await call("background", {})).toContain("running");
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 4000 }).toContain("exit 7");
+  expect(await call("background", { id: 1 })).toContain("finished");
+});

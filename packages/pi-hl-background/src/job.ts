@@ -1,0 +1,224 @@
+import { fork } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+  watch,
+  rmSync,
+  rmdirSync,
+} from "node:fs";
+import { join } from "node:path";
+
+import { getPackageDir, type BashOperations } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+
+export type Options = Parameters<BashOperations["exec"]>[2];
+
+export type Launch = {
+  dir: string;
+  command: string;
+  cwd: string;
+  options: Pick<Options, "timeout" | "env">;
+  shellPath: string | undefined;
+};
+
+function launch() {
+  const child = fork(new URL("./worker.mjs", import.meta.url), [getPackageDir()], {
+    detached: true,
+    stdio: "ignore",
+    execArgv: [],
+  });
+  const active = new Set<string>();
+  child.on("message", (dir) => {
+    if (typeof dir === "string") active.delete(dir);
+  });
+  const ready = Promise.withResolvers<void>();
+  const deadline = setTimeout(() => {
+    ready.reject(new Error("Timed out starting the Pi Bash worker"));
+    child.kill("SIGKILL");
+  }, 10000);
+  child.once("message", () => {
+    clearTimeout(deadline);
+    child.unref();
+    child.channel?.unref();
+    ready.resolve();
+  });
+  child.on("error", ready.reject);
+  child.once("close", () => {
+    clearTimeout(deadline);
+    ready.reject(new Error("Cannot start the Pi Bash worker"));
+    for (const dir of active) {
+      if (existsSync(dir) && !existsSync(join(dir, "result")))
+        writeFileSync(join(dir, "result"), "worker lost");
+    }
+  });
+  return { child, active, ready: ready.promise };
+}
+
+function validateTimeout(timeout: number | undefined) {
+  if (
+    timeout !== undefined &&
+    (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2147483647)
+  )
+    throw new Error("Invalid timeout in seconds");
+}
+export function supervisor() {
+  let worker: ReturnType<typeof launch> | undefined;
+  return {
+    async start(session: string, command: string, cwd: string, opts: Options, shellPath?: string) {
+      const { timeout, env } = opts;
+      validateTimeout(timeout);
+      if (!worker?.child.connected) worker = launch();
+      const { child, ready, active } = worker;
+      await ready;
+      opts.signal?.throwIfAborted();
+      const dir = mkdtempSync(prefix(session));
+      try {
+        active.add(dir);
+        writeFileSync(join(dir, "output"), "");
+        const job: Launch = {
+          dir,
+          command,
+          cwd,
+          options: {
+            ...(env ? { env } : {}),
+            ...(timeout === undefined ? {} : { timeout }),
+          },
+          shellPath,
+        };
+        await new Promise<void>((resolve, reject) =>
+          child.send(job, (error) => (error ? reject(error) : resolve())),
+        );
+        return dir;
+      } catch (error) {
+        active.delete(dir);
+        clean(dir);
+        throw error;
+      }
+    },
+    dispose() {
+      if (worker?.child.connected) worker.child.disconnect();
+      worker = undefined;
+    },
+  };
+}
+function prefix(session: string) {
+  return "/tmp/hl-bg-" + createHash("sha256").update(session).digest("hex").slice(0, 16) + "-";
+}
+export function owned(dir: string, session: string) {
+  const base = prefix(session);
+  if (!dir.startsWith(base) || !/^[a-zA-Z0-9]{6}$/.test(dir.slice(base.length))) return false;
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  return info?.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0;
+}
+
+export function stop(dir: string) {
+  if (status(dir) === "running") writeFileSync(join(dir, "stop"), "");
+}
+export function observe(dir: string, changed: () => void, failed: (error: Error) => void) {
+  // macOS may not report writes to an open log on its parent directory.
+  const events = watch(dir, { persistent: false }, (_event, file) => {
+    if (!file || file === "result") changed();
+  });
+  events.on("error", failed);
+  const output = watch(join(dir, "output"), { persistent: false }, changed);
+  output.on("error", failed);
+  return () => {
+    events.close();
+    output.close();
+  };
+}
+
+export function foreground(dir: string, opts: Options, move: Promise<void>) {
+  let offset = 0;
+  const fd = openSync(join(dir, "output"), "r");
+  const buffer = Buffer.alloc(65536);
+  const { promise, resolve, reject } =
+    Promise.withResolvers<NonNullable<ReturnType<typeof result>>>();
+  function read() {
+    try {
+      const code = result(dir);
+      const end = fstatSync(fd).size;
+      while (offset < end) {
+        const count = readSync(fd, buffer, 0, Math.min(end - offset, buffer.length), offset);
+        if (!count) break;
+        offset += count;
+        opts.onData(Buffer.from(buffer.subarray(0, count)));
+      }
+      if (code !== undefined) resolve(code);
+    } catch (error) {
+      reject(error);
+    }
+  }
+  const close = observe(dir, read, reject);
+  function cancel() {
+    try {
+      stop(dir);
+    } catch (error) {
+      reject(error);
+    }
+  }
+  if (opts.signal?.aborted) cancel();
+  else opts.signal?.addEventListener("abort", cancel, { once: true });
+  read();
+  return Promise.race([promise, move])
+    .then(async (code) => {
+      if (code === undefined && !opts.signal?.aborted) return undefined;
+      const finished = await promise;
+      clean(dir);
+      if (finished === "stopped" || opts.signal?.aborted) throw new Error("aborted");
+      if (finished === "worker lost")
+        throw new Error("Pi Bash worker exited. Command status unknown; inspect before retrying.");
+      if (finished === "timeout") throw new Error("timeout:" + opts.timeout);
+      return finished;
+    })
+    .finally(() => {
+      close();
+      closeSync(fd);
+      opts.signal?.removeEventListener("abort", cancel);
+    });
+}
+
+export function clean(dir: string) {
+  for (const name of ["output", "result", "stop"]) rmSync(join(dir, name), { force: true });
+  rmdirSync(dir);
+}
+
+function result(dir: string) {
+  const path = join(dir, "result");
+  if (!existsSync(path)) return undefined;
+  const code = readFileSync(path, "utf8");
+  if (code === "stopped" || code === "timeout" || code === "worker lost") return code;
+  if (!/^\d{1,3}$/.test(code) || Number(code) > 255)
+    throw new Error("Invalid background exit status");
+  return Number(code);
+}
+export function status(dir: string) {
+  const code = result(dir);
+  if (code === "timeout") return "exit 124 (timeout)";
+  return typeof code === "number" ? "exit " + code : (code ?? "running");
+}
+
+export function tail(dir: string) {
+  const fd = openSync(join(dir, "output"), "r");
+  try {
+    const buffer = Buffer.alloc(4096);
+    const length = readSync(
+      fd,
+      buffer,
+      0,
+      buffer.length,
+      Math.max(0, fstatSync(fd).size - buffer.length),
+    );
+    return stripTerminalSequences(buffer.toString("utf8", 0, length)).trim();
+  } finally {
+    closeSync(fd);
+  }
+}
