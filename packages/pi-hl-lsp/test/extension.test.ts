@@ -1808,6 +1808,22 @@ it("lists findings without attribution for a native write to a new file", async 
   expect(editOutput(result)).toContain("may be older");
 });
 
+it("keeps checking callers after the server suppressed a repeated empty report", async () => {
+  const state = await session(true, "caller-silent-change", { native: true });
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  const first = await tool(state, "write", {
+    path: "index.ts",
+    content: "const value = 1; // unchanged\n",
+  });
+  expect(editOutput(first)).toContain("server reported nothing");
+  const second = await tool(state, "write", {
+    path: "index.ts",
+    content: "export {};\n",
+  });
+  expect(editOutput(second)).toContain("1 new error in caller.ts");
+  expect(editOutput(second)).toContain("server reported nothing");
+});
+
 it.each(["caller-push", "caller-pull", "caller-batched"])(
   "detects a broken caller after a native edit (%s)",
   async (mode) => {
@@ -1834,6 +1850,35 @@ it.each(["caller-unversioned", "caller-mixed"])(
     expect(editOutput(result)).not.toContain("new error");
   },
 );
+
+it("does not attribute a caller checked by only one overlapping edit after silence", async () => {
+  const state = await session(true, "caller-silent-change", { native: true });
+  await writeFile(join(state.cwd, "caller.ts"), "other(); value();\n");
+  const first = await tool(state, "write", {
+    path: "index.ts",
+    content: "const other = 1;\nconst value = 1;\n",
+  });
+  expect(editOutput(first)).toContain("server reported nothing");
+  const calls = [
+    { oldText: "value = 1", newText: "value = 2" },
+    { oldText: "other = 1", newText: "other = 2" },
+  ].map((edit) => fauxToolCall("edit", { path: "index.ts", edits: [edit] }));
+  state.faux.setResponses([
+    fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await state.runtime.session.sendCustomMessage(
+    { customType: "test", content: "edit", display: false },
+    { triggerTurn: true },
+  );
+  const results = state.runtime.session.messages.filter(
+    (message) => message.role === "toolResult" && message.toolName === "edit",
+  );
+  expect(results).toHaveLength(2);
+  const output = results.map(editOutput).join("\n");
+  expect(output).toContain("1 error in caller.ts");
+  expect(output).not.toContain("new error");
+});
 
 it.each(["error-lines", "pull-incomplete-sibling", "pull-truncated-sibling"])(
   "does not attribute an error to one of two overlapping native edits (%s)",

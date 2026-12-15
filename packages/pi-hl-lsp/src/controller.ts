@@ -842,7 +842,9 @@ export type EditBaseline = {
 
 function priorFor({ file, errors, correlated, result }: Prior & { result: Observation }): Prior {
   if (
-    (!correlated && result.evidence !== "settled_unversioned") ||
+    (!correlated &&
+      result.evidence !== "settled_unversioned" &&
+      result.evidence !== "unchanged_empty") ||
     errors.size !== result.reportedErrors
   )
     throw new Error("no reliable baseline");

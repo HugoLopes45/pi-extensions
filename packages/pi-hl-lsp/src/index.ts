@@ -435,21 +435,12 @@ export default function hlLsp(pi: ExtensionAPI): void {
     };
   });
 
-  // Pi can preflight siblings before either write. Shared findings cannot be attributed to one call.
+  // A sibling can break a caller omitted from its own scan, even if the two lists are disjoint.
   function rememberEdit(id: string, batch: EditBaseline) {
-    const files = new Map(batch.files.map((prior) => [prior.file, prior]));
-    for (const pending of edits.values()) {
-      if (!pending.files.length || !batch.files.length) {
-        for (const prior of [...pending.files, ...batch.files]) prior.correlated = false;
-        continue;
-      }
-      for (const prior of pending.files) {
-        const shared = files.get(prior.file);
-        if (shared) {
-          prior.correlated = false;
-          shared.correlated = false;
-        }
-      }
+    if (edits.size) {
+      for (const prior of batch.files) prior.correlated = false;
+      for (const pending of edits.values())
+        for (const prior of pending.files) prior.correlated = false;
     }
     edits.set(id, batch);
   }

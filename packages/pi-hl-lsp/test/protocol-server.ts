@@ -714,6 +714,7 @@ function reportedFindings(value: unknown): object[] {
 // Modes whose publication carries the document version, so an empty list proves a clean file, and the code each mode reports.
 const versionedModes = new Set<string | undefined>([
   "caller-push",
+  "caller-silent-change",
   "caller-batched",
   "caller-large",
   "versioned",
@@ -804,7 +805,11 @@ function silent(uri: string, changed: boolean): boolean {
     publishedUris.add(uri);
     return false;
   }
-  return mode === "caller-pull" || silentModes.has(mode) || (mode === "dedupe-empty" && changed);
+  return (
+    mode === "caller-pull" ||
+    silentModes.has(mode) ||
+    (changed && (mode === "dedupe-empty" || mode === "caller-silent-change"))
+  );
 }
 // `changed` marks didChange; dedupe-empty stays silent for it, as cli.mjs:21942 does.
 async function publishDiagnostics(value: unknown, changed: boolean) {
