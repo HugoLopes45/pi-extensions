@@ -588,6 +588,22 @@ it("bounds the reminded reply by the Review deadline without cancelling the obse
   expect(observer.status).toMatchObject({ state: "armed", lastError: null, backlog: 0 });
 });
 
+it("keeps automatic reviews active after a consultation deadline", async () => {
+  const prompts = scriptReviews(["report", "hang", "report"]);
+  const { session, observer } = await observeScripted({ reviewTimeoutMs: 250 });
+  await session.prompt("Seed context");
+  await expect(observer.consult("Investigate")).rejects.toThrow(
+    /consultation deadline exceeded.*250 ms.*queue: \d+ ms.*phase: response.*tools: 0\/8.*narrower/,
+  );
+  await session.prompt("Continue");
+  expect(observer.status).toMatchObject({
+    state: "armed",
+    lastError: null,
+    backlog: 0,
+  });
+  expect(prompts).toHaveLength(3);
+});
+
 it("ends a reminded Review after two invalid reports without pausing", async () => {
   const prompts = scriptReviews(["text", "invalid", "invalid", "report"]);
   const { session, observer } = await observeScripted();
@@ -706,7 +722,8 @@ it("enforces investigative calls independently of the catch-up setting", async (
   expect(conversation(session.messages)).toHaveLength(2);
 });
 
-async function batchedQuotaFixture(kind: "review" | "consultation") {
+async function batchedQuotaFixture(kind: "review" | "consultation", lateTool?: string) {
+  const results: Context["messages"] = [];
   let requests = 0;
   globalThis.onlookerObserverTest = {
     stream(model, context) {
@@ -721,12 +738,18 @@ async function batchedQuotaFixture(kind: "review" | "consultation") {
         provider: model.provider,
         api: model.api,
       };
+      if (exercise) results.push(...context.messages);
       if (exercise && ++requests === 1) {
+        if (lateTool) {
+          const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 90_000);
+          onTestFinished(() => clock.mockRestore());
+        }
         message.content = [0, 1, 2].map((index) => ({
           type: "toolCall",
           id: `batch-read-${index}`,
-          name: "read",
-          arguments: { path: "/no-onlooker-test-file" },
+          name: lateTool ?? "read",
+          arguments:
+            lateTool === "onlooker_report" ? { findings: [] } : { path: "/no-onlooker-test-file" },
         }));
         message.stopReason = "toolUse";
       } else if (privateRole && !consultation) {
@@ -767,11 +790,26 @@ async function batchedQuotaFixture(kind: "review" | "consultation") {
   await session.prompt("Seed context");
   return {
     observer,
+    results,
     get requests() {
       return requests;
     },
   };
 }
+
+it.each(["read", "onlooker_report"])(
+  "reserves the final consultation quarter before the first %s",
+  async (tool) => {
+    const fixture = await batchedQuotaFixture("consultation", tool);
+    await expect(fixture.observer.consult("Investigate")).resolves.toBe(
+      "Partial answer from the available evidence",
+    );
+    const first = fixture.results.find(
+      (message) => message.role === "toolResult" && message.toolCallId === "batch-read-0",
+    );
+    expect(JSON.stringify(first)).toContain("answer now");
+  },
+);
 
 it("lets a review conclude after a batch crosses the investigative limit", async () => {
   const fixture = await batchedQuotaFixture("review");
@@ -788,7 +826,13 @@ it("lets a consultation conclude after a batch crosses the investigative limit",
   expect(fixture.requests).toBe(2);
 });
 
-it("keeps automatic reviews active after a consultation exhausts its tool quota", async () => {
+it.each(["read", "onlooker_report"])(
+  "keeps automatic reviews active after %s exceeds the consultation quota",
+  checkQuota,
+);
+
+async function checkQuota(lastTool: string) {
+  let calls = 0;
   globalThis.onlookerObserverTest = {
     stream(model, context) {
       const message = {
@@ -801,12 +845,13 @@ it("keeps automatic reviews active after a consultation exhausts its tool quota"
         const consultation = JSON.stringify(
           context.messages.findLast((entry) => entry.role === "user"),
         ).includes("Consultation request");
+        const read = consultation && (++calls <= 2 || lastTool === "read");
         message.content = [
           {
             type: "toolCall",
             id: `quota-${context.messages.length}`,
-            name: consultation ? "read" : "onlooker_report",
-            arguments: consultation ? { path: "/no-onlooker-test-file" } : { findings: [] },
+            name: read ? "read" : "onlooker_report",
+            arguments: read ? { path: "/no-onlooker-test-file" } : { findings: [] },
           },
         ];
         message.stopReason = "toolUse";
@@ -844,7 +889,7 @@ it("keeps automatic reviews active after a consultation exhausts its tool quota"
   await session.prompt("Continue the main task");
   expect(observer.status.spend.reviews.count).toBeGreaterThan(reviews);
   expect(observer.status).toMatchObject({ state: "armed", lastError: null });
-});
+}
 
 it("lets the Onlooker report once its investigative calls reach the limit", async () => {
   let calls = 0;
