@@ -72,6 +72,55 @@ async function controller(
   return { instance, file, spawnLog };
 }
 
+it("does not cache temporary rename diagnostics against disk text", async () => {
+  const { instance, file } = await controller("rename-diverging");
+  const other = join(dirname(file), "other.ts");
+  await writeFile(other, 'import { value } from "./index";\n');
+  reads.queried = file;
+  onTestFinished(() => {
+    reads.queried = undefined;
+    reads.paths = [];
+    for (const stream of reads.streams.values()) stream.end();
+    reads.streams.clear();
+  });
+  const result = await instance.rename(file, { line: 1, symbol: "value" }, "renamed");
+  expect(result.outcome).toBe("refused");
+  expect(reads.paths).not.toContain(other);
+});
+
+it("ignores an unrelated comment after the diagnostic range", async () => {
+  const { instance, file } = await controller("error-lines");
+  const signal = new AbortController().signal;
+  await writeFile(file, "ERROR\n");
+  await instance.newErrors(file, signal);
+  await writeFile(file, "ERROR // note\n");
+  expect(await instance.newErrors(file, signal)).toMatchObject({ errors: [] });
+});
+
+it("reports an identical error on a different line when the file length is unchanged", async () => {
+  const { instance, file } = await controller("error-lines");
+  const signal = new AbortController().signal;
+  await writeFile(file, "ERROR\nkeep\nfixed\n");
+  await instance.newErrors(file, signal);
+  await writeFile(file, "fixed\nkeep\nERROR\n");
+  expect(await instance.newErrors(file, signal)).toMatchObject({
+    errors: [{ range: { start: { line: 2 } } }],
+  });
+});
+
+it("distinguishes a replacement error from a line shifted by an insertion", async () => {
+  const { instance, file } = await controller("error-lines");
+  const signal = new AbortController().signal;
+  await writeFile(file, "first ERROR\n");
+  await instance.newErrors(file, signal);
+  await writeFile(file, "fixed\nsecond ERROR\n");
+  expect(await instance.newErrors(file, signal)).toMatchObject({
+    errors: [{ range: { start: { line: 1 } } }],
+  });
+  await writeFile(file, "header\nfixed\nsecond ERROR\n");
+  expect(await instance.newErrors(file, signal)).toMatchObject({ errors: [] });
+});
+
 it("evicts the least recently used baseline once 128 files have one", async () => {
   const { instance, file } = await controller("error-lines");
   const folder = dirname(file);
@@ -123,7 +172,9 @@ it("reports a new error after more warnings than are shown", async () => {
 });
 
 it("answers with a timeout whose half and tenth are not whole milliseconds", async () => {
-  const { instance, file } = await controller("normal", true, true, { timeoutMs: 3001 });
+  const { instance, file } = await controller("normal", true, true, {
+    timeoutMs: 3001,
+  });
   expect(await instance.query("hover", file, { line: 1, column: 7 })).toMatchObject({
     outcome: "completed",
   });

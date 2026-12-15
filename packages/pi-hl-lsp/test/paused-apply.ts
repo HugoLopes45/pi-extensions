@@ -1,5 +1,4 @@
-// Child process for rename.test.ts: applies an edit with a move, then hangs instead of removing its journal,
-// so the parent can kill it at the point where every file is written and moved but the journal remains.
+// Pause at the requested crash boundary until the parent terminates this process.
 import fs from "node:fs/promises";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 
@@ -15,12 +14,19 @@ registerHooks({
 });
 
 // The default export is the mutable module object; syncBuiltinESMExports copies the change to named imports.
-const { unlink } = fs;
+const { unlink, rename } = fs;
+async function pause() {
+  process.stdout.write("paused\n");
+  await new Promise(() => setInterval(() => {}, 1000));
+}
 Object.assign(fs, {
+  rename: async (from: string, to: string) => {
+    await rename(from, to);
+    if (process.argv[6] === "backup" && to.endsWith(".bak")) await pause();
+  },
   unlink: async (path: string) => {
     if (!path.endsWith(".json")) return unlink(path);
-    process.stdout.write("paused\n");
-    await new Promise(() => setInterval(() => {}, 1000));
+    await pause();
   },
 });
 syncBuiltinESMExports();

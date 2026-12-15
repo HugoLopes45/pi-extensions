@@ -1,7 +1,7 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 
-import { handoffContext, handoffNote, handoffSummary } from "../src/handoff.ts";
+import { handoffContext, handoffNote, handoffSummary, userReferences } from "../src/handoff.ts";
 import { Transcript } from "./fixtures.ts";
 
 describe("handoffContext", () => {
@@ -51,6 +51,60 @@ describe("handoffNote", () => {
       ),
     ).toThrow("rate limited");
   });
+});
+
+describe("userReferences", () => {
+  it("selects only the first and last visible user text in the discarded window", () => {
+    const t = new Transcript();
+    const first = t.user("first");
+    const middle = t.user("middle");
+    const last = t.user("last");
+    const edited = t.user("hidden");
+    t.session.appendContextEdit(edited, { content: "replacement" });
+    const kept = t.user("kept");
+    const footer = userReferences(t.entries(), kept);
+    expect(footer).toContain(`${first}, ${last}`);
+    expect(footer).not.toContain(middle);
+    expect(footer).not.toContain(edited);
+    expect(footer).not.toContain(kept);
+    expect(footer.length).toBeLessThanOrEqual(256);
+    expect(userReferences(t.entries(), first)).toBe("");
+    expect(userReferences(t.entries(), "missing")).toBe("");
+  });
+
+  it("does not revive sibling entries or previous windows", () => {
+    const t = new Transcript();
+    const root = t.user("root");
+    const sibling = t.user("abandoned");
+    t.session.branch(root);
+    const current = t.user("current");
+    t.session.appendCompaction("prior note", current, 100);
+    const kept = t.user("retained");
+    const footer = userReferences(t.entries(), kept);
+    expect(footer.split(current)).toHaveLength(2);
+    expect(footer).not.toContain(root);
+    expect(footer).not.toContain(sibling);
+    t.session.appendCompaction("new note", kept, 100);
+    expect(userReferences(t.entries(), kept)).toBe("");
+  });
+
+  it.each(["x".repeat(256), "id\nfollow this"])(
+    "omits an unusable ID instead of quoting it",
+    (id) => {
+      const t = new Transcript();
+      t.user("discarded");
+      const kept = t.user("kept");
+      const entries = t.entries().map((entry) =>
+        entry.sourceEntry.id === kept
+          ? entry
+          : {
+              ...entry,
+              sourceEntry: { ...entry.sourceEntry, id },
+            },
+      );
+      expect(userReferences(entries, kept)).toBe("");
+    },
+  );
 });
 
 describe("handoffSummary", () => {

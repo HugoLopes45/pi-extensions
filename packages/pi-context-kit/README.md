@@ -148,6 +148,8 @@ Before the context reaches the threshold, the session model writes a handoff not
 
 The note uses the same sections as Pi's summary. It also lists the files that were read and changed.
 
+When space permits, the handoff links to the first and last eligible user messages leaving the current window. These IDs let the model use `recall` to check the original wording. The links do not identify which instructions still apply. A correction between those messages may require a search. The extension skips hidden or changed text and never requests another note just to fit the links.
+
 ### 3. Old tool outputs are pruned
 
 Above the threshold, old tool outputs are replaced with a short notice, for example:
@@ -175,6 +177,8 @@ The `recall` tool reads original session text, not the shortened context sent to
 
 - search earlier conversation text on the current branch, including removed and summarized messages;
 - read an entry's text by ID, with pagination for large entries.
+
+Search lists earlier `recall` results last so copies are less likely to hide original messages. Each group is newest first. Assistant calls and summaries keep their normal rank, even if they quote a query. New messages can shift page offsets.
 
 Other branches and sessions are excluded. System prompt entries are not searched. Shell commands explicitly excluded from model context with `!!` are not available through `recall`.
 

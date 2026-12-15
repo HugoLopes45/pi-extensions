@@ -460,6 +460,7 @@ export class LanguageServer {
             },
           },
           workspace: {
+            workspaceEdit: { documentChanges: true },
             fileOperations: { willRename: true, didRename: true },
             workspaceFolders: true,
             diagnostics: { refreshSupport: true },

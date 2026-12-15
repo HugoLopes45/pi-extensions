@@ -1,5 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
+
 import type { AssistantMessage, Context, Message } from "@earendil-works/pi-ai";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { type FileLists, fileLists, formatFileLists } from "./files.ts";
 
@@ -66,6 +68,34 @@ export function handoffNote(response: AssistantMessage): string | undefined {
     .join("\n")
     .trim();
   return note || undefined;
+}
+
+function visibleUserText(entry: ProjectedSessionEntry): boolean {
+  const { sourceEntry, messages } = entry;
+  if (sourceEntry.type !== "message" || sourceEntry.message.role !== "user") return false;
+  const [visible] = messages;
+  if (messages.length !== 1 || visible?.role !== "user") return false;
+  const { content } = visible;
+  if (!isDeepStrictEqual(content, sourceEntry.message.content)) return false;
+  return typeof content === "string"
+    ? content.trim().length > 0
+    : content.some((block) => block.type === "text" && block.text.trim().length > 0);
+}
+
+/** Only point to originals whose text the model actually saw in this window. */
+export function userReferences(
+  entries: readonly ProjectedSessionEntry[],
+  firstKeptEntryId: string,
+): string {
+  const end = entries.findIndex(({ sourceEntry }) => sourceEntry.id === firstKeptEntryId);
+  if (end <= 0) return "";
+  const removed = entries.slice(0, end);
+  const first = removed.find(visibleUserText)?.sourceEntry.id;
+  const last = removed.findLast(visibleUserText)?.sourceEntry.id;
+  if (!first || !last || ![first, last].every((id) => /^[\w-]+$/.test(id))) return "";
+  const ids = first === last ? first : `${first}, ${last}`;
+  const footer = `\n\nEarlier user entries, oldest to newest: ${ids}. Use recall(entryId) for exact wording. Check later corrections before acting.`;
+  return footer.length <= 256 ? footer : "";
 }
 
 /** The compaction summary and details for a note, with Pi's cumulative file sections. */
