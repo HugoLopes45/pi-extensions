@@ -20,12 +20,18 @@ const links = vi.hoisted(() => ({
   atReplace: undefined as string | undefined,
   atPublish: undefined as string | undefined,
   atMove: undefined as string | undefined,
+  completedJournal: undefined as string | undefined,
   noLinks: false,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fsPromises>();
   return {
     ...actual,
+    readdir: async (dir: string) => {
+      const names = await actual.readdir(dir);
+      if (links.completedJournal) await actual.unlink(links.completedJournal);
+      return names;
+    },
     rename: async (from: string, to: string) => {
       if (links.atReplace && (links.atReplace === to || links.atReplace === from)) {
         await actual.writeFile(links.atReplace, "last save");
@@ -149,6 +155,25 @@ it.each(["from", "to"] as const)("queues a move without edits behind its %s path
   });
   expect(await pending.result).toMatchObject({ outcome: "written" });
   expect(await readFile(move.to, "utf8")).toBe("old");
+});
+
+it("continues recovery when another session finishes an edit after listing journals", async () => {
+  const agentDir = await directory();
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const dir = join(agentDir, "hl-lsp", "journal");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "other.json"), "{}");
+  links.completedJournal = join(dir, "finished.json");
+  onTestFinished(() => {
+    links.completedJournal = undefined;
+  });
+  await writeFile(links.completedJournal, "{}");
+  const notes = await recoverInterruptedEdits();
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain("other.json");
 });
 
 it("reports malformed JSON without losing other recovery notices", async () => {
