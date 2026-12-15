@@ -34,30 +34,47 @@ export async function searchEntries(
     const text = entryText(entry);
     return text ? [{ entry, text }] : [];
   });
+  const query = options.regex ? options.query : options.query.toLowerCase();
   const indexes = options.regex
     ? await regexIndexes(
         indexed.map(({ text }) => text),
-        options.query,
+        query,
         signal,
       )
-    : indexed.map(({ text }) => text.toLowerCase().indexOf(options.query.toLowerCase()));
-  const sources: string[] = [];
-  const copies: string[] = [];
-  for (let i = indexed.length - 1; i >= 0; i--) {
-    const item = indexed[i];
-    const index = indexes[i];
-    if (!item || index === undefined || index < 0) continue;
-    const { entry, text } = item;
-    const group = isRecallResult(entry) ? copies : sources;
-    group.push(`${entry.id} ${entryLabel(entry)}: ${snippet(text, index)}`);
-  }
-  const hits = sources.concat(copies);
-  if (hits.length === 0) return "No entries match.";
-  const offset = clamp(options.offset, 0, hits.length, 0);
+    : indexed.map(({ text }) => text.toLowerCase().indexOf(query));
+  return searchPage(indexed, indexes, options);
+}
+
+function searchPage(
+  indexed: readonly { entry: SessionEntry; text: string }[],
+  indexes: readonly number[],
+  options: SearchOptions,
+): string {
+  const offset = clamp(options.offset, 0, Number.MAX_SAFE_INTEGER, 0);
   const limit = clamp(options.limit, 1, MAX_RESULTS, DEFAULT_RESULTS);
-  const page = hits.slice(offset, offset + limit);
+  const page: string[] = [];
+  let matches = 0;
+  // Visit originals first so only the requested page needs snippets, even across the boundary.
+  for (const copies of [false, true]) {
+    for (let i = indexed.length - 1; i >= 0; i--) {
+      const index = indexes[i];
+      if (index === undefined || index < 0) continue;
+      const item = indexed[i];
+      if (!item || isRecallResult(item.entry) !== copies) continue;
+      const { entry, text } = item;
+      matches++;
+      if (matches > offset && page.length < limit) {
+        page.push(`${entry.id} ${entryLabel(entry)}: ${snippet(text, index)}`);
+      }
+    }
+  }
+  return formatPage(page, offset, matches);
+}
+
+function formatPage(page: string[], offset: number, matches: number): string {
+  if (matches === 0) return "No entries match.";
   const end = offset + page.length;
-  if (end < hits.length) page.push(`[${hits.length} matches. Use offset=${end} for more.]`);
+  if (end < matches) page.push(`[${matches} matches. Use offset=${end} for more.]`);
   return page.join("\n");
 }
 

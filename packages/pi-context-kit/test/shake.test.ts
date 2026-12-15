@@ -31,6 +31,13 @@ describe("shake", () => {
     ]);
   });
 
+  it("elides a block that reaches the minimum after rounding up", () => {
+    const t = new Transcript();
+    const id = t.assistant(`<a>${"x".repeat(390)}</a>`);
+    t.assistant(filler(600));
+    expect(shake(t.entries(), ELIDE)[0]?.targetId).toBe(id);
+  });
+
   it("elides blocks quickly in output with many unclosed tags", () => {
     const t = new Transcript();
     const page = `${"<br>line\n".repeat(25_000)}<log>\n${filler(300)}\n</log>`;
