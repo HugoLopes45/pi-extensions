@@ -1,0 +1,804 @@
+import { resolve } from "node:path";
+
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  InMemoryCredentialStore,
+  InMemoryModelsStore,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  createCodemodeExtension,
+  initTheme,
+  ToolExecutionComponent,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
+import { recordToolOutputs } from "pi-hl-utils/testing/tool-testing";
+import { it, expect, onTestFinished, vi } from "vitest";
+
+async function start() {
+  const cwd = import.meta.dirname;
+  const faux = fauxProvider({
+    models: [{ id: "test", contextWindow: 32000, maxTokens: 4096 }],
+  });
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsStore: new InMemoryModelsStore(),
+    modelsPath: null,
+  });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const settingsManager = SettingsManager.inMemory({
+    retry: { enabled: false },
+    compaction: { keepRecentTokens: 100, reserveTokens: 1000 },
+  });
+  const recorder = recordToolOutputs((name) => session.getToolDefinition(name));
+  const resourceLoader = new DefaultResourceLoader({
+    cwd,
+    agentDir: cwd,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [createCodemodeExtension({ mode: "on" }), recorder.extension],
+    additionalExtensionPaths: [resolve(import.meta.dirname, "../extensions/index.ts")],
+  });
+  await resourceLoader.reload();
+  expect(resourceLoader.getExtensions().errors).toEqual([]);
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir: cwd,
+    model: faux.getModel(),
+    modelRuntime,
+    resourceLoader,
+    settingsManager,
+    sessionManager: SessionManager.inMemory(cwd),
+  });
+  onTestFinished(() => session.dispose());
+  onTestFinished(() => recorder.check());
+  await session.bindExtensions({});
+  async function call(args: Parameters<typeof fauxToolCall>[1]) {
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("todo", args)),
+      fauxAssistantMessage("ok"),
+    ]);
+    await session.prompt("Update work");
+    const result = session.messages.at(-2);
+    if (result?.role !== "toolResult") throw new Error("Missing tool result");
+    return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+  }
+  return { session, call, faux, outputs: recorder.outputs };
+}
+
+it("returns only the completed task and its newly active successor", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["Read docs", "Run tests", "Report"] });
+  expect(await call({ action: "done", id: 1 })).toBe("1 done: Read docs\n2 active: Run tests");
+  expect(await call({ action: "list", history: true })).toBe(
+    "1 done: Read docs\n2 active: Run tests\n3 pending: Report",
+  );
+});
+
+it("restores only the selected branch after reload and tree navigation", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Check output"] });
+  const point = session.sessionManager.getLeafId();
+  if (!point) throw new Error("Missing branch point");
+  await call({ action: "done", id: 1 });
+  await session.reload();
+  expect(await call({ action: "list", history: true })).toBe("1 done: Check output");
+  await session.navigateTree(point);
+  expect(await call({ action: "list" })).toBe("1 active: Check output");
+});
+
+it("gives the model only open work after compaction even if the summary omits it", async () => {
+  const { session, call, faux } = await start();
+  await call({ action: "add", tasks: ["Finished step", "Verify migrations"] });
+  await call({ action: "done", id: 1 });
+  let next = "";
+  faux.setResponses([
+    fauxAssistantMessage("log ".repeat(1000)),
+    fauxAssistantMessage("Summary without a plan."),
+    fauxAssistantMessage("Log reviewed."),
+  ]);
+  await session.prompt("Review logs");
+  await session.compact();
+  faux.setResponses([
+    (context) => {
+      next = JSON.stringify(context.messages);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await session.prompt("Continue");
+  expect(next).toContain("2 active: Verify migrations");
+  expect(next).not.toContain("Finished step");
+});
+
+it("shows a blocker with a reason, then resumes the same task", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["Test import"] });
+  expect(await call({ action: "block", id: 1, reason: "Missing fixture" })).toBe(
+    "1 blocked: Test import (Missing fixture)",
+  );
+  expect(await call({ action: "start", id: 1 })).toBe("1 active: Test import");
+});
+
+it("rejects a malformed batch without adding its valid prefix", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["Read docs", "   "] });
+  expect(await call({ action: "list" })).toBe("No tasks.");
+});
+
+it("moves focus without losing the previous phase", async () => {
+  const { call } = await start();
+  await call({ action: "add", phase: "Build", tasks: ["Bundle"] });
+  await call({ action: "add", phase: "Test", tasks: ["Smoke test"] });
+  await call({ action: "start", id: 2 });
+  await call({ action: "start", id: 1 });
+  expect(await call({ action: "list" })).toBe(
+    "1 active: [Build] Bundle\n2 pending: [Test] Smoke test",
+  );
+});
+
+it("previews the next work, fits narrow terminals and disappears when finished", async () => {
+  const { session, call } = await start();
+  initTheme("dark");
+  const ui = session.extensionRunner.getUIContext();
+  let render: (width: number) => string[] = () => [];
+  await session.bindExtensions({
+    uiContext: {
+      ...ui,
+      setWidget(_key, content) {
+        if (typeof content === "function") {
+          const widget = content(createMenuTui().tui, ui.theme);
+          render = (width) => widget.render(width).map(stripTerminalSequences);
+        } else render = () => content ?? [];
+      },
+    },
+  });
+  await call({ action: "add", tasks: ["Read docs", "Verify migrations"] });
+  await call({ action: "done", id: 1 });
+  expect(render(80).join(" ")).toContain("1/2");
+  expect(render(80).join(" ")).toContain("●");
+  expect(render(80).join(" ")).toContain("Verify migrations");
+  expect(visibleWidth(render(12).join(""))).toBeLessThanOrEqual(12);
+  await call({ action: "done", id: 2 });
+  expect(render(80)).toEqual([]);
+});
+
+it("lets the user correct a task without a model turn and informs the model on the next prompt", async () => {
+  const { session, call, faux } = await start();
+  await call({ action: "add", tasks: ["Check UI"] });
+  let calls = 0;
+  faux.setResponses([
+    () => {
+      calls++;
+      return fauxAssistantMessage("Unexpected turn");
+    },
+  ]);
+  await session.prompt("/todo done 1");
+  await session.prompt("/todo start 1");
+  expect(calls).toBe(0);
+  let next = "";
+  faux.setResponses([
+    (context) => {
+      next = JSON.stringify(context.messages);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await session.prompt("Continue");
+  expect(next).toContain("1 done: Check UI");
+  expect(await call({ action: "list", history: true })).toBe("1 done: Check UI");
+});
+
+it("does not reopen completed work on a stale start request", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["Inspect code"] });
+  await call({ action: "done", id: 1 });
+  await call({ action: "start", id: 1 });
+  expect(await call({ action: "list", history: true })).toBe("1 done: Inspect code");
+});
+
+it.each([
+  ["conflicting focus", [{ id: 2, title: "Second", status: "active" }]],
+  [
+    "duplicate ids",
+    [
+      { id: 1, title: "First", status: "done" },
+      { id: 1, title: "Again", status: "active" },
+    ],
+  ],
+  ["malformed", [{ id: 1, title: "Overwrite", status: "unknown" }]],
+  ["missing predecessor", [{ id: 3, title: "Orphan", status: "pending" }]],
+])("prevents writes to a %s journal and recovers on a clean branch", async (_, data) => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Original"] });
+  const point = session.sessionManager.getLeafId();
+  if (!point) throw new Error("Missing branch point");
+  session.sessionManager.appendCustomEntry("hl-todo", data);
+  await session.reload();
+  expect(await call({ action: "add", tasks: ["New"] })).toContain("Invalid todo journal");
+  await session.navigateTree(point);
+  expect(await call({ action: "list" })).toBe("1 active: Original");
+});
+
+it("accepts null for omitted optional tool arguments", async () => {
+  const { call } = await start();
+  expect(
+    await call({
+      action: "add",
+      tasks: ["Check output"],
+      phase: null,
+      id: null,
+      reason: null,
+    }),
+  ).toBe("1 active: Check output");
+});
+
+it("bounds the recovery note and keeps the active item visible on a long plan", async () => {
+  const { session, call, faux } = await start();
+  const titles = Array.from(
+    { length: 30 },
+    (_, i) => "Review " + String(i) + " " + "a".repeat(145),
+  );
+  await call({ action: "add", tasks: titles });
+  await call({ action: "start", id: 30 });
+  faux.setResponses([
+    fauxAssistantMessage("log ".repeat(1000)),
+    fauxAssistantMessage("Summary"),
+    fauxAssistantMessage("Log reviewed."),
+  ]);
+  await session.prompt("Review logs");
+  await session.compact();
+  const note = session.messages.findLast(
+    (message) => message.role === "custom" && message.customType === "hl-todo",
+  );
+  if (note?.role !== "custom") throw new Error("Missing recovery note");
+  expect(note.content).toContain("30 active: Review 29");
+  expect(note.content).toContain('{"action":"done","id":30}');
+  expect(note.content).toContain("1 pending: Review 0 ");
+  expect(note.content).not.toContain("2 pending:");
+  expect(note.content).toContain("list");
+  const cursor = /offset=(\d+)/.exec(String(note.content));
+  if (!cursor) throw new Error("Missing cursor");
+  const seen = String(note.content)
+    .split("\n")
+    .filter((l) => /^\d+ /.test(l))
+    .map((l) => l.split(" ")[0]);
+  const page = await call({ action: "list", offset: Number(cursor[1]) });
+  expect(page.startsWith(String(seen.length) + " pending:")).toBe(true);
+  expect(note.content.length).toBeLessThanOrEqual(2048);
+});
+
+it("gives the model planning guidance without a user asking for todo", async () => {
+  const { session } = await start();
+  expect(session.getActiveToolNames()).toContain("todo");
+  expect(session.systemPrompt).toMatch(/Use todo .*3\+/);
+  session.setActiveToolsByName(["read"]);
+  expect(session.systemPrompt).not.toContain("Use todo");
+});
+
+it("advances in the current phase and skips blocked work", async () => {
+  const { call } = await start();
+  await call({ action: "add", phase: "Other", tasks: ["Later"] });
+  await call({ action: "add", phase: "Build", tasks: ["Bundle", "Verify"] });
+  await call({ action: "start", id: 2 });
+  expect(await call({ action: "block", id: 2, reason: "Waiting" })).toContain(
+    "3 active: [Build] Verify",
+  );
+  expect(await call({ action: "done", id: 3 })).toContain("1 active: [Other] Later");
+});
+
+it("pages open tasks without repeating completed work", async () => {
+  const { call } = await start();
+  const tasks = Array.from({ length: 30 }, (_, i) => String(i) + " " + "b".repeat(145));
+  await call({ action: "add", tasks });
+  await call({ action: "done", id: 1 });
+  let offset = 0;
+  const ids: number[] = [];
+  while (offset < 29) {
+    const page = await call({ action: "list", offset });
+    expect(page.length).toBeLessThanOrEqual(2048);
+    const rows = page.split("\n").filter((row) => /^\d+ /.test(row));
+    expect(rows.length).toBeGreaterThan(0);
+    ids.push(...rows.map((row) => Number.parseInt(row, 10)));
+    offset += rows.length;
+    expect(/offset=(\d+)/.exec(page)?.[1]).toBe(offset < 29 ? String(offset) : undefined);
+  }
+  expect(ids).toEqual(tasks.slice(1).map((_, i) => i + 2));
+});
+
+it("renames and cancels work without counting it as done", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Wrong", "Keep"] });
+  expect(await call({ action: "rename", id: 1, title: "Retest" })).toBe("1 active: Retest");
+  expect(await call({ action: "cancel", id: 1 })).toBe("1 cancelled: Retest\n2 active: Keep");
+  await session.reload();
+  expect(await call({ action: "list" })).toBe("2 active: Keep");
+  expect(await call({ action: "list", history: true })).toContain("1 cancelled: Retest");
+});
+
+it("applies the user's menu choice without calling the model", async () => {
+  const { session, call, faux } = await start();
+  await call({ action: "add", tasks: ["Check output"] });
+  const ui = session.extensionRunner.getUIContext();
+  await session.bindExtensions({
+    uiContext: {
+      ...ui,
+      select: async (title, items) =>
+        title === "Tasks" ? items[0] : items.find((item) => item === "Rename"),
+      editor: async () => "Check JSON",
+    },
+  });
+  let calls = 0;
+  faux.setResponses([
+    () => {
+      calls++;
+      return fauxAssistantMessage("Unexpected turn");
+    },
+  ]);
+  await session.prompt("/todo");
+  expect(calls).toBe(0);
+  expect(await call({ action: "list" })).toBe("1 active: Check JSON");
+});
+
+it("keeps successful updates compact, with full details on expansion and visible errors", async () => {
+  const { session } = await start();
+  initTheme("dark");
+  const card = new ToolExecutionComponent(
+    "todo",
+    "test",
+    { action: "add", tasks: ["Inspect parser", "Run checks"] },
+    undefined,
+    session.getToolDefinition("todo"),
+    createMenuTui().tui,
+    import.meta.dirname,
+  );
+  card.setArgsComplete();
+  const text = () => card.render(90).map(stripTerminalSequences).join("\n");
+  card.updateResult({
+    content: [{ type: "text", text: "1 active: Inspect parser\n2 pending: Run checks" }],
+    isError: false,
+  });
+  expect(text()).not.toContain("Run checks");
+  card.setExpanded(true);
+  expect(text()).toContain("2 pending: Run checks");
+  card.setExpanded(false);
+  card.updateResult({
+    content: [{ type: "text", text: "Missing id" }],
+    isError: true,
+  });
+  expect(text()).toContain("Missing id");
+});
+
+it("notifies on a blank menu edit without changing the title", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Check output"] });
+  const notices: string[] = [];
+  await session.bindExtensions({
+    uiContext: {
+      ...session.extensionRunner.getUIContext(),
+      select: async (title, items) => (title === "Tasks" ? items[0] : "Rename"),
+      editor: async () => "  ",
+      notify: (message) => notices.push(message),
+    },
+  });
+  await session.prompt("/todo");
+  expect(notices.join(" ")).toContain("title");
+  expect(await call({ action: "list" })).toBe("1 active: Check output");
+});
+
+it("acknowledges batches without sending every title back to the model", async () => {
+  const { call } = await start();
+  const reply = await call({
+    action: "add",
+    tasks: ["Inspect", "Implement", "Test"],
+  });
+  expect(reply).toContain("1 active: Inspect");
+  expect(reply).not.toContain("Implement");
+  expect(reply).toContain("2-3");
+});
+
+it("lets codemode consume task objects without parsing text", async () => {
+  const { session, faux } = await start();
+  session.setActiveToolsByName(["todo", "codemode"]);
+  faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall("codemode", {
+        code: 'const result=await tools.todo({action:"add",tasks:["Inspect","Build","Check"]}); return result.tasks.map(t=>t.status).join("/");',
+      }),
+    ),
+    fauxAssistantMessage("ok"),
+  ]);
+  await session.prompt("Plan");
+  expect(JSON.stringify(session.messages.at(-2))).toContain("active/pending/pending");
+});
+
+it("rejects already cancelled writes before touching the journal", async () => {
+  const { session, call } = await start();
+  const tool = session.getToolDefinition("todo");
+  if (!tool) throw new Error("Missing todo");
+  const signal = AbortSignal.abort(new Error("Stopped"));
+  await expect(
+    tool.execute(
+      "abort",
+      { action: "add", tasks: ["Skip"] },
+      signal,
+      undefined,
+      session.extensionRunner.createToolContext("abort", signal),
+    ),
+  ).rejects.toThrow("Stopped");
+  expect(await call({ action: "list" })).toBe("No tasks.");
+});
+
+it("retains the last good state when Pi rejects a journal write", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Check"] });
+  const append = vi
+    .spyOn(session.sessionManager, "appendCustomEntry")
+    .mockImplementationOnce(() => {
+      throw new Error("Disk full");
+    });
+  expect(await call({ action: "done", id: 1 })).toContain("Disk full");
+  append.mockRestore();
+  expect(await call({ action: "list" })).toBe("1 active: Check");
+});
+
+it("exposes local journal permissions and returns only the listed page to scripts", async () => {
+  const { session, call, outputs } = await start();
+  await call({
+    action: "add",
+    tasks: Array.from({ length: 30 }, (_, i) => String(i) + "a".repeat(145)),
+  });
+  const text = await call({ action: "list" });
+  const count = text.split("\n").length - 1;
+  expect(outputs.at(-1)?.structuredContent).toMatchObject({
+    next_offset: count,
+  });
+  expect(outputs.at(-1)?.structuredContent).toHaveProperty(`tasks.${count - 1}.id`, count);
+  expect(outputs.at(-1)?.structuredContent).toHaveProperty("tasks.length", count);
+  expect(session.getToolDefinition("todo")?.annotations).toMatchObject({
+    openWorldHint: false,
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+  });
+});
+
+it("commits one final state per affected id for mixed updates", async () => {
+  const { session, call, outputs } = await start();
+  await call({ action: "add", tasks: ["A", "B", "C", "D"] });
+  const entries = () =>
+    session.sessionManager
+      .getBranch()
+      .filter((e) => e.type === "custom" && e.customType === "hl-todo");
+  const count = entries().length;
+  const reply = await call({
+    action: "update",
+    updates: [
+      { action: "done", id: 1 },
+      { action: "block", id: 2, reason: "Waiting" },
+      { action: "rename", id: 4, title: "Review" },
+    ],
+  });
+  expect(reply).toContain("3 active: C");
+  expect(reply).not.toContain("2 active");
+  expect(entries()).toHaveLength(count + 1);
+  expect(outputs.at(-1)?.structuredContent).toMatchObject({
+    tasks: [
+      { id: 1, status: "done" },
+      { id: 2, status: "blocked" },
+      { id: 3, status: "active" },
+      { id: 4, title: "Review" },
+    ],
+  });
+  await session.reload();
+  expect(await call({ action: "list" })).toBe(
+    "3 active: C\n4 pending: Review\n2 blocked: B (Waiting)",
+  );
+});
+
+it.each([
+  [1, "Duplicate"],
+  [99, "open task"],
+])("rejects a bad second change to %i without partial progress", async (id, error) => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["A", "B"] });
+  expect(
+    await call({
+      action: "update",
+      updates: [
+        { action: "done", id: 1 },
+        { action: "cancel", id },
+      ],
+    }),
+  ).toContain(error);
+  expect(await call({ action: "list" })).toBe("1 active: A\n2 pending: B");
+});
+
+it("preserves the provider message prefix through grouped calls and an unchanged follow-up", async () => {
+  const { session, faux } = await start();
+  const requests: string[][] = [];
+  const messages = [
+    fauxAssistantMessage(
+      fauxToolCall("todo", {
+        action: "add",
+        tasks: ["Read", "Build", "Check"],
+      }),
+    ),
+    fauxAssistantMessage([
+      fauxToolCall("todo", { action: "done", id: 1 }),
+      fauxToolCall("todo", { action: "done", id: 2 }),
+    ]),
+    fauxAssistantMessage("Ready"),
+    fauxAssistantMessage("ok"),
+  ];
+  faux.setResponses(
+    messages.map((response) => (context) => {
+      requests.push(context.messages.map((m) => JSON.stringify(m)));
+      return response;
+    }),
+  );
+  await session.prompt("Work");
+  await session.prompt("Continue");
+  expect(requests).toHaveLength(4);
+  expectStablePrefix(requests);
+  expect(requests.at(-1)?.join("")).toContain("3 active: Check");
+});
+
+it("does not silently drop extra changes on a single edit", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["A", "B"] });
+  await call({ action: "done", id: 1, updates: [{ action: "cancel", id: 2 }] });
+  expect(await call({ action: "list" })).toBe("1 active: A\n2 pending: B");
+});
+
+it("keeps batch-only data out of the model's tool reply", async () => {
+  const { session, faux } = await start();
+  const tasks = Array.from(
+    { length: 30 },
+    (_, i) => "Inspect " + String(i) + " " + "a".repeat(145),
+  );
+  let reply = "";
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("todo", { action: "add", tasks })),
+    (context) => {
+      reply = JSON.stringify(context.messages.filter((m) => m.role === "toolResult"));
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await session.prompt("Inspect");
+  expect(reply).toContain("2-30 pending");
+  expect(reply).not.toContain("Inspect 29");
+});
+
+it("rejects oversized add and update requests rather than truncating a transaction", async () => {
+  const { call } = await start();
+  const tasks = Array.from({ length: 64 }, (_, i) => "Test " + String(i));
+  await call({ action: "add", tasks: [...tasks, "Overflow"] });
+  expect(await call({ action: "list" })).toBe("No tasks.");
+  await call({ action: "add", tasks });
+  await call({ action: "add", tasks: ["Last"] });
+  await call({
+    action: "update",
+    updates: Array.from({ length: 65 }, (_, i) => ({
+      id: i + 1,
+      action: "done",
+    })),
+  });
+  expect(await call({ action: "list" })).toContain("65 pending: Last");
+});
+
+it("rejects edits that would silently discard a title or a reason", async () => {
+  const { call } = await start();
+  await call({ action: "add", tasks: ["A", "B"] });
+  await call({
+    action: "update",
+    updates: [
+      { action: "done", id: 1 },
+      { action: "done", id: 2, title: "Still needed" },
+    ],
+  });
+  await call({ action: "done", id: 1, reason: "Blocked until Tuesday" });
+  expect(await call({ action: "list" })).toBe("1 active: A\n2 pending: B");
+});
+
+function expectStablePrefix(requests: string[][]) {
+  for (const [index, before] of requests.slice(0, -1).entries()) {
+    expect(requests[index + 1]?.slice(0, before.length)).toEqual(before);
+  }
+}
+
+function readCall() {
+  return fauxToolCall("read", { path: import.meta.filename, limit: 1 });
+}
+
+function readStep() {
+  return fauxAssistantMessage(readCall());
+}
+
+async function work(
+  { session, faux }: Awaited<ReturnType<typeof start>>,
+  steps: ReturnType<typeof fauxAssistantMessage>[],
+) {
+  const requests: string[][] = [];
+  faux.setResponses(
+    [...steps, fauxAssistantMessage("Finished")].map((response) => (context) => {
+      requests.push(context.messages.map((m) => JSON.stringify(m)));
+      return response;
+    }),
+  );
+  await session.prompt("Investigate");
+  expect(session.messages.at(-1)).toMatchObject({
+    role: "assistant",
+    stopReason: "stop",
+  });
+  return requests;
+}
+
+it("adds one hidden planning hint after three successful tool rounds without a new turn or changing the prefix", async () => {
+  const agent = await start();
+  const requests = await work(agent, Array.from({ length: 7 }, readStep));
+  expect(requests).toHaveLength(8);
+  const hints = requests.map(
+    (messages) => messages.filter((m) => m.includes("remaining steps")).length,
+  );
+  expect(hints).toEqual([0, 0, 0, 1, 1, 1, 1, 1]);
+  expectStablePrefix(requests);
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toMatchObject([
+    { display: false },
+  ]);
+});
+
+it("stays silent with an existing plan", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Fix", "Test"] });
+  await work(agent, Array.from({ length: 4 }, readStep));
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("does not ask for a new plan after the model already used todo", async () => {
+  const agent = await start();
+  await work(agent, [
+    fauxAssistantMessage(fauxToolCall("todo", { action: "list" })),
+    ...Array.from({ length: 4 }, readStep),
+  ]);
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("does not advertise a disabled tool", async () => {
+  const agent = await start();
+  agent.session.setActiveToolsByName(["read"]);
+  await work(agent, Array.from({ length: 3 }, readStep));
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("does not accumulate parallel reads, failed tools or short requests", async () => {
+  const agent = await start();
+  const parallel = fauxAssistantMessage(Array.from({ length: 3 }, readCall));
+  const failed = fauxAssistantMessage(
+    fauxToolCall("read", {
+      path: resolve(import.meta.dirname, "missing-file.txt"),
+    }),
+  );
+  await work(agent, [parallel, failed, readStep()]);
+  await work(agent, [readStep(), readStep()]);
+  await work(agent, []);
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("does not repeat an ignored hint on the same branch after reload", async () => {
+  const agent = await start();
+  await work(agent, Array.from({ length: 3 }, readStep));
+  await agent.session.reload();
+  await work(agent, Array.from({ length: 3 }, readStep));
+  const hints = agent.session.sessionManager
+    .getBranch()
+    .filter((entry) => entry.type === "custom_message" && entry.customType === "hl-todo-hint");
+  expect(hints).toHaveLength(1);
+});
+
+function commands(count: number) {
+  return fauxAssistantMessage(
+    Array.from({ length: count }, () => fauxToolCall("bash", { command: "true" })),
+  );
+}
+
+it("nudges only twice at twelve successful commands with unfinished work, without forcing a turn", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Fix", "Test"] });
+  const requests = await work(agent, [
+    commands(11),
+    readStep(),
+    fauxAssistantMessage(fauxToolCall("bash", { command: "exit 1" })),
+    commands(1),
+    commands(12),
+    commands(12),
+  ]);
+  expect(
+    requests.map((messages) => messages.filter((m) => m.includes("still open")).length),
+  ).toEqual([0, 0, 0, 0, 1, 2, 2]);
+  expectStablePrefix(requests);
+});
+
+it("resets the interval on a list read but only restores the reminder budget on progress", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Fix", "Test"] });
+  const list = () => fauxAssistantMessage(fauxToolCall("todo", { action: "list" }));
+  const done = fauxAssistantMessage(fauxToolCall("todo", { action: "done", id: 1 }));
+  const requests = await work(agent, [
+    commands(11),
+    list(),
+    commands(1),
+    commands(11),
+    commands(12),
+    list(),
+    commands(12),
+    done,
+    commands(12),
+  ]);
+  expect(
+    requests.map((messages) => messages.filter((m) => m.includes("still open")).length),
+  ).toEqual([0, 0, 0, 0, 1, 2, 2, 2, 2, 3]);
+  expect(requests.at(-1)?.join("")).toContain("still open: 1");
+});
+
+it("does not nudge when only blocked tasks remain", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Review"] });
+  await agent.call({ action: "block", id: 1, reason: "Waiting for feedback" });
+  await work(agent, [commands(12)]);
+  expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("lists the actual successor before earlier tasks from another phase", async () => {
+  const { call } = await start();
+  await call({ action: "add", phase: "Release", tasks: ["Publish"] });
+  await call({ action: "add", phase: "Build", tasks: ["Compile", "Check"] });
+  await call({ action: "start", id: 2 });
+  expect(await call({ action: "list" })).toBe(
+    "2 active: [Build] Compile\n3 pending: [Build] Check\n1 pending: [Release] Publish",
+  );
+  expect(await call({ action: "done", id: 2 })).toContain("3 active: [Build] Check");
+});
+
+it("gives a stale plan's active id and next action without a list call", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", phase: "Docs", tasks: ["Publish"] });
+  await agent.call({
+    action: "add",
+    phase: "CI",
+    tasks: ["Fix lint", "Run tests"],
+  });
+  await agent.call({ action: "start", id: 2 });
+  await work(agent, [commands(12)]);
+  const hint = agent.session.messages.findLast((m) => m.role === "custom");
+  if (hint?.role !== "custom") throw new Error("Missing progress reminder");
+  expect(hint.content).toContain("2 active: [CI] Fix lint");
+  expect(hint.content).toContain('{"action":"done","id":2}');
+  expect(hint.content).toContain("3 pending: [CI] Run tests");
+  expect(hint.content).not.toContain("Publish");
+});
+
+it("does not inject todo instructions on compaction while the tool is disabled", async () => {
+  const { session, faux, call } = await start();
+  await call({ action: "add", tasks: ["Build", "Verify"] });
+  session.setActiveToolsByName(["read"]);
+  faux.setResponses([
+    fauxAssistantMessage("log ".repeat(1000)),
+    fauxAssistantMessage("Summary"),
+    fauxAssistantMessage("Ok"),
+  ]);
+  await session.prompt("Review logs");
+  await session.compact();
+  expect(session.messages.filter((m) => m.role === "custom" && m.customType === "hl-todo")).toEqual(
+    [],
+  );
+});
