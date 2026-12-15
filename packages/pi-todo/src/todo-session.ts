@@ -2,7 +2,8 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 
 const titleSchema = Type.String({
-  pattern: "^(?=.*\\S)[^\\p{Cc}\\p{Zl}\\p{Zp}]+$",
+  // Codex disallows look-ahead. Match leading spaces, then require a nonblank character.
+  pattern: "^[\\p{Zs}\\uFEFF]*[^\\p{Cc}\\p{Z}\\uFEFF][^\\p{Cc}\\p{Zl}\\p{Zp}]*$",
   maxLength: 160,
 });
 export const invalidTitle = "Provide a single-line title (1-160 characters).";
