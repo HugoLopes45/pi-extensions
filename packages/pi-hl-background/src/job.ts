@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -11,64 +11,104 @@ import {
   readSync,
   writeFileSync,
   watch,
-  unlinkSync,
+  rmSync,
   rmdirSync,
 } from "node:fs";
 import { join } from "node:path";
 
-import type { BashOperations } from "@earendil-works/pi-coding-agent";
+import { getPackageDir, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 export type Options = Parameters<BashOperations["exec"]>[2];
 
-export function backend() {
-  if (spawnSync("tmux", ["-V"]).status !== 0) return undefined;
-  // Probe the invocation we need. Ubuntu ships uutils, macOS often has gtimeout.
-  return ["timeout", "gtimeout"].find(
-    (name) =>
-      spawnSync(name, ["-k", "2", "0", "/bin/sh", "-c", "exit 37"], {
-        timeout: 2000,
-      }).status === 37,
-  );
+export type Launch = {
+  dir: string;
+  command: string;
+  cwd: string;
+  options: Pick<Options, "timeout" | "env">;
+  shellPath: string | undefined;
+};
+
+function launch() {
+  const child = fork(new URL("./worker.mjs", import.meta.url), [getPackageDir()], {
+    detached: true,
+    stdio: "ignore",
+    execArgv: [],
+  });
+  const active = new Set<string>();
+  child.on("message", (dir) => {
+    if (typeof dir === "string") active.delete(dir);
+  });
+  const ready = Promise.withResolvers<void>();
+  const deadline = setTimeout(() => {
+    ready.reject(new Error("Timed out starting the Pi Bash worker"));
+    child.kill("SIGKILL");
+  }, 10000);
+  child.once("message", () => {
+    clearTimeout(deadline);
+    child.unref();
+    child.channel?.unref();
+    ready.resolve();
+  });
+  child.on("error", ready.reject);
+  child.once("close", () => {
+    clearTimeout(deadline);
+    ready.reject(new Error("Cannot start the Pi Bash worker"));
+    for (const dir of active) {
+      if (existsSync(dir) && !existsSync(join(dir, "result")))
+        writeFileSync(join(dir, "result"), "worker lost");
+    }
+  });
+  return { child, active, ready: ready.promise };
 }
 
-// The supervisor owns the timeout even when Pi exits. Never interpolate user input in its script.
-const supervisor = `
-dir=$1
-# Give the command its own group even before timeout sets one up.
-set -m
-stop() {
-  trap '' INT HUP TERM
-  if kill -TERM -- "-$child" 2>/dev/null; then
-    sleep 0.25
-    kill -KILL -- "-$child" 2>/dev/null
-  fi
-  wait "$child"
-  finish stopped
+function validateTimeout(timeout: number | undefined) {
+  if (
+    timeout !== undefined &&
+    (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2147483647)
+  )
+    throw new Error("Invalid timeout in seconds");
 }
-finish() {
-  wait "$reader" || set -- 125
-  unlink "$dir/pipe"
-  printf '%s' "$1" > "$dir/pending" && mv "$dir/pending" "$dir/result"
-  exit
+export function supervisor() {
+  let worker: ReturnType<typeof launch> | undefined;
+  return {
+    async start(session: string, command: string, cwd: string, opts: Options, shellPath?: string) {
+      const { timeout, env } = opts;
+      validateTimeout(timeout);
+      if (!worker?.child.connected) worker = launch();
+      const { child, ready, active } = worker;
+      await ready;
+      opts.signal?.throwIfAborted();
+      const dir = mkdtempSync(prefix(session));
+      try {
+        active.add(dir);
+        writeFileSync(join(dir, "output"), "");
+        const job: Launch = {
+          dir,
+          command,
+          cwd,
+          options: {
+            ...(env ? { env } : {}),
+            ...(timeout === undefined ? {} : { timeout }),
+          },
+          shellPath,
+        };
+        await new Promise<void>((resolve, reject) =>
+          child.send(job, (error) => (error ? reject(error) : resolve())),
+        );
+        return dir;
+      } catch (error) {
+        active.delete(dir);
+        clean(dir);
+        throw error;
+      }
+    },
+    dispose() {
+      if (worker?.child.connected) worker.child.disconnect();
+      worker = undefined;
+    },
+  };
 }
-# Bound only the diagnostic stream. A file limit on the command would also cap downloads.
-mkfifo "$dir/pipe" || { printf 125 > "$dir/result"; exit 125; }
-{
-  if ! (ulimit -f 16384 && exec cat); then
-    [ "$(wc -c < "$dir/output")" -ge 16777216 ] || exit 125
-    printf '\\n[log truncated; final bytes follow]\\n'
-    tail -c 3800
-  fi
-} < "$dir/pipe" > "$dir/output" &
-reader=$!
-"$5" -k 2 "$2" "$3" -c "$4" </dev/null > "$dir/pipe" 2>&1 &
-child=$!
-trap stop INT HUP TERM
-wait "$child"
-finish "$?"
-`;
-
 function prefix(session: string) {
   return "/tmp/hl-bg-" + createHash("sha256").update(session).digest("hex").slice(0, 16) + "-";
 }
@@ -79,65 +119,9 @@ export function owned(dir: string, session: string) {
   return info?.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0;
 }
 
-export function start(
-  session: string,
-  command: string,
-  cwd: string,
-  opts: Options,
-  shell: string,
-  timeout: string,
-) {
-  opts.signal?.throwIfAborted();
-  if (
-    opts.timeout !== undefined &&
-    (!Number.isFinite(opts.timeout) || opts.timeout <= 0 || opts.timeout > 2147483)
-  )
-    throw new Error("Invalid timeout in seconds");
-  // A short private socket path avoids the Unix socket path limit on macOS.
-  const dir = mkdtempSync(prefix(session));
-  writeFileSync(join(dir, "output"), "");
-  try {
-    execFileSync(
-      "tmux",
-      [
-        "-S",
-        join(dir, "socket"),
-        "-f",
-        "/dev/null",
-        "new-session",
-        "-d",
-        "-c",
-        cwd,
-        "/bin/bash",
-        "-c",
-        supervisor,
-        "bg",
-        dir,
-        String(opts.timeout ?? 0),
-        shell,
-        command + "\n",
-        timeout,
-      ],
-      { env: opts.env, cwd },
-    );
-  } catch (error) {
-    clean(dir);
-    throw error;
-  }
-  return dir;
-}
-
 export function stop(dir: string) {
-  if (status(dir) !== "running") return;
-  try {
-    execFileSync("tmux", ["-S", join(dir, "socket"), "send-keys", "C-c"], {
-      stdio: "pipe",
-    });
-  } catch (error) {
-    if (status(dir) === "running") throw error;
-  }
+  if (status(dir) === "running") writeFileSync(join(dir, "stop"), "");
 }
-
 export function observe(dir: string, changed: () => void, failed: (error: Error) => void) {
   // macOS may not report writes to an open log on its parent directory.
   const events = watch(dir, { persistent: false }, (_event, file) => {
@@ -156,7 +140,8 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
   let offset = 0;
   const fd = openSync(join(dir, "output"), "r");
   const buffer = Buffer.alloc(65536);
-  const { promise, resolve, reject } = Promise.withResolvers<number | "stopped">();
+  const { promise, resolve, reject } =
+    Promise.withResolvers<NonNullable<ReturnType<typeof result>>>();
   function read() {
     try {
       const code = result(dir);
@@ -180,7 +165,8 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
       reject(error);
     }
   }
-  opts.signal?.addEventListener("abort", cancel, { once: true });
+  if (opts.signal?.aborted) cancel();
+  else opts.signal?.addEventListener("abort", cancel, { once: true });
   read();
   return Promise.race([promise, move])
     .then(async (code) => {
@@ -188,6 +174,9 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
       const finished = await promise;
       clean(dir);
       if (finished === "stopped" || opts.signal?.aborted) throw new Error("aborted");
+      if (finished === "worker lost")
+        throw new Error("Pi Bash worker exited. Command status unknown; inspect before retrying.");
+      if (finished === "timeout") throw new Error("timeout:" + opts.timeout);
       return finished;
     })
     .finally(() => {
@@ -198,13 +187,7 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
 }
 
 export function clean(dir: string) {
-  for (const name of ["output", "result", "socket"]) {
-    try {
-      unlinkSync(join(dir, name));
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-    }
-  }
+  for (const name of ["output", "result", "stop"]) rmSync(join(dir, name), { force: true });
   rmdirSync(dir);
 }
 
@@ -212,13 +195,14 @@ function result(dir: string) {
   const path = join(dir, "result");
   if (!existsSync(path)) return undefined;
   const code = readFileSync(path, "utf8");
-  if (code === "stopped") return code;
+  if (code === "stopped" || code === "timeout" || code === "worker lost") return code;
   if (!/^\d{1,3}$/.test(code) || Number(code) > 255)
     throw new Error("Invalid background exit status");
   return Number(code);
 }
 export function status(dir: string) {
   const code = result(dir);
+  if (code === "timeout") return "exit 124 (timeout)";
   return typeof code === "number" ? "exit " + code : (code ?? "running");
 }
 

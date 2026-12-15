@@ -18,12 +18,11 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 
 ## Quick start
 
-Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and a compatible `timeout` or `gtimeout` (GNU or uutils coreutils) on macOS or Linux.
+Use Node.js 22.19 or later and the Node.js distribution of Pi 1.7.0 or later on macOS or Linux. No tmux or external timeout utility is required.
 
-1. Check `tmux -V` and `timeout --version` or `gtimeout --version`. On macOS, Homebrew provides `tmux` and `coreutils`.
-2. Load the extension without another Bash replacement. If either prerequisite is missing, Pi warns you and keeps its native Bash.
-3. Ask Pi to run `sleep 45; echo finished` with Bash. After 30 seconds the tool returns a job number.
-4. Type a new request or use `/bg` to check the job.
+1. Load the extension without another Bash replacement.
+2. Ask Pi to run `sleep 45; echo finished` with Bash. After 30 seconds the tool returns a job number.
+3. Type a new request or use `/bg` to check the job.
 
 ## Commands
 
@@ -34,7 +33,7 @@ Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and a compatible `timeout` o
 
 ## How it works
 
-The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. Direct calls start in a private detached tmux server. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode use Pi's local Bash backend and stay synchronous.
+The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. A detached Node worker loads the host Pi SDK once per session. Pi's `createLocalBashOperations()` runs each direct command, streams the output and handles timeouts and cancellation. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode use Pi's local Bash backend and stay synchronous.
 
 A priority message (steer) moves pending direct Bash calls to the background so Pi can act on the message. A follow-up waits. With `background: true`, Bash waits up to 150 ms for an immediate result before returning a job number. The handoff includes recent output, a log path and a reason: requested, threshold, shortcut or steer. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
 
@@ -50,11 +49,11 @@ Set `afterSeconds` from 0.01 to 86400 seconds and `maxJobs` from 1 to 64. Each d
 }
 ```
 
-A Bash timeout still applies from launch. For example, a 2400-second timeout does not restart after the 30-second handoff. The timeout utility normally returns exit 124 on expiration.
+A Bash timeout still applies from launch. For example, a 2400-second timeout does not restart after the 30-second handoff. Background deadlines appear as `exit 124 (timeout)`. A command returning 124 on its own remains an ordinary exit.
 
 ## Limits
 
-- Direct Bash calls incur tmux startup overhead and see the tmux environment. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
+- The first direct Bash call starts the worker. After Pi exits, the worker stays alive until its jobs finish. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
 - Job output stays in private `/tmp/hl-bg-*` directories. Logs can contain sensitive data. Each log retains the first 16 MiB and, on overflow, a truncation marker and up to 3800 trailing bytes at completion. This limit does not apply to files the command writes. Remove old logs through `/bg`. The operating system can remove them. Jobs do not survive a reboot.
 - A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
 - This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.

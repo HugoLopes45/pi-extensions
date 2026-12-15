@@ -1,4 +1,6 @@
-import { existsSync, mkdtempSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, statSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -302,26 +304,67 @@ it("keeps ids stable when an earlier log is unavailable", async () => {
   expect(await call("background", { id: 1 })).toContain("Unknown");
 });
 
+it("preserves the Pi session and terminal environment without starting tmux", async () => {
+  const { session, call } = await start();
+  const reply = await call("bash", {
+    command: 'printf "%s:%s" "$PI_SESSION_ID" "$TMUX"',
+  });
+  expect(reply).toBe(session.sessionManager.getSessionId() + ":" + (process.env.TMUX ?? ""));
+});
+it("distinguishes a command returning 124 from a deadline", async () => {
+  const { call } = await start();
+  expect(await call("bash", { command: "exit 124", timeout: 3 })).toContain("exited with code 124");
+});
+it("rejects invalid timeouts before launching a job", async () => {
+  const { call } = await start();
+  const reply = await call("bash", {
+    command: "echo should-not-run",
+    timeout: 0,
+    background: true,
+  });
+  expect(reply).toContain("Invalid timeout");
+  expect(reply).not.toContain("exited with code");
+  expect(await call("background", {})).toBe("No background jobs");
+});
+it("recovers after the detached worker exits", async () => {
+  const { call } = await start();
+  const parent = Number(await call("bash", { command: "echo $PPID" }));
+  if (!Number.isSafeInteger(parent) || parent <= 1 || parent === process.pid)
+    throw new Error("Missing worker pid");
+  const owner = execFileSync("ps", ["-o", "ppid=", "-p", String(parent)], {
+    encoding: "utf8",
+  });
+  if (Number(owner) !== process.pid) throw new Error("Not our test worker");
+  process.kill(parent, "SIGKILL");
+  await expect
+    .poll(() => call("bash", { command: "echo recovered" }), { timeout: 2500 })
+    .toContain("recovered");
+});
 it("cleans foreground files after cancellation", async () => {
   const { session, faux } = await start();
-  const ready = Promise.withResolvers<string>();
+  const ready = Promise.withResolvers<void>();
   session.subscribe((event) => {
-    if (event.type === "tool_execution_update") {
-      const dir = JSON.stringify(event.partialResult).match(
-        /(\/tmp\/hl-bg-[a-zA-Z0-9-]+)\/socket/,
-      )?.[1];
-      if (dir) ready.resolve(dir);
-    }
+    if (
+      event.type === "tool_execution_update" &&
+      JSON.stringify(event.partialResult).includes("running")
+    )
+      ready.resolve();
   });
+  const key = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const dirs = () => readdirSync("/tmp").filter((name) => name.startsWith("hl-bg-" + key + "-"));
   faux.setResponses([
-    fauxAssistantMessage(fauxToolCall("bash", { command: 'echo "$TMUX"; sleep 4' })),
+    fauxAssistantMessage(fauxToolCall("bash", { command: "echo running; sleep 4" })),
     fauxAssistantMessage("ok"),
   ]);
   const run = session.prompt("Run command");
-  const dir = await ready.promise;
+  await ready.promise;
+  expect(dirs()).toHaveLength(1);
   await session.abort();
   await run;
-  await expect.poll(() => existsSync(dir), { timeout: 1000 }).toBe(false);
+  await expect.poll(dirs, { timeout: 1000 }).toEqual([]);
 });
 
 it("shows progress and opens the selected output from /bg", async () => {

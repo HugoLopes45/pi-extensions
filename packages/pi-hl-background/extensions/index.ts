@@ -7,10 +7,19 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
 import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
-import { registerSteering, watchSteering } from "pi-hl-utils/steering";
+import { registerSteering, subscribeSteering, hasSteering } from "pi-hl-utils/steering";
 import { Type, type Static } from "typebox";
 
-import { start, clean, backend, status, tail, foreground, owned, stop } from "../src/job.js";
+import {
+  supervisor,
+  clean,
+  status,
+  tail,
+  foreground,
+  owned,
+  stop,
+  type Options,
+} from "../src/job.js";
 import { key as namespace, monitor } from "../src/monitor.js";
 const defaults = { afterSeconds: 30, maxJobs: 16 };
 const config = defineLayeredSettings({
@@ -43,11 +52,7 @@ class Promoted extends Error {
     readonly output: string,
   ) {
     super(
-      "Background #" +
-        job.id +
-        " running (" +
-        job.reason +
-        "). Do not poll. Continue independent work. Use background for output or to stop this job.",
+      `Background #${job.id} running (${job.reason}). Do not poll. Continue independent work. Use background for output or to stop this job.`,
     );
   }
 }
@@ -62,12 +67,14 @@ function message(text: string) {
 }
 export default function background(pi: ExtensionAPI) {
   registerSteering(pi);
+  const worker = supervisor();
   const jobs: (string | undefined)[] = [];
   let observer: ReturnType<typeof monitor> | undefined;
   pi.on("before_agent_start", (event) => {
     if (event.messageType === "user") observer?.newPrompt();
   });
   pi.on("session_shutdown", () => {
+    worker.dispose();
     observer?.dispose();
     observer = undefined;
   });
@@ -76,31 +83,26 @@ export default function background(pi: ExtensionAPI) {
     id: string,
     session: string,
     dir: string,
-    opts: Parameters<BashOperations["exec"]>[2],
+    opts: Options,
     requested: boolean,
     after: number,
   ) {
     const move = Promise.withResolvers<void>();
-    const steer = watchSteering(session);
     let reason: Job["reason"] = requested ? "requested" : "threshold";
     function promote(cause: Job["reason"]) {
       reason = cause;
       move.resolve();
     }
     pending.set(id, () => promote("shortcut"));
-    if (steer.signal.aborted) promote("steer");
-    else
-      steer.signal.addEventListener("abort", () => promote("steer"), {
-        once: true,
-      });
+    const unsubscribe = subscribeSteering(session, () => promote("steer"));
+    if (hasSteering(session)) promote("steer");
     // Let immediate shell failures return as ordinary tool results.
     const timer = setTimeout(move.resolve, requested ? 150 : after * 1000);
     try {
       const code = await foreground(dir, opts, move.promise);
-      if (code === 124 && opts.timeout) throw new Error("timeout:" + opts.timeout);
       return code ?? reason;
     } finally {
-      steer.dispose();
+      unsubscribe();
       clearTimeout(timer);
       pending.delete(id);
     }
@@ -140,14 +142,7 @@ export default function background(pi: ExtensionAPI) {
     observer = current;
     const bash = pi.getAllTools().find((tool) => tool.name === "bash");
     if (!bash?.sourceInfo.path.startsWith("builtin:")) return;
-    const timeout = backend();
-    if (!timeout) {
-      ctx.ui.notify(
-        "Background disabled: install tmux and a compatible timeout or gtimeout. Bash is unchanged.",
-        "warning",
-      );
-      return;
-    }
+    if (process.platform === "win32" || process.versions.bun) return;
     const native = createBashToolDefinition(ctx.cwd);
     if (!native.outputSchema)
       throw new Error("Background requires Pi's structured Bash output schema.");
@@ -174,12 +169,13 @@ export default function background(pi: ExtensionAPI) {
           ...defaults,
           ...config.parseOptions(raw, "global"),
         };
-        const full = !nested.has(id) && current.size() + pending.size >= maxJobs;
+        const direct = !nested.has(id);
+        const full = direct && current.size() + pending.size >= maxJobs;
         if (full && args.background)
           throw new Error("Background job limit reached. Wait for a job to finish or stop one.");
         const operations: BashOperations = {
           async exec(command, cwd, opts) {
-            const dir = start(session, command, cwd, opts, shellPath ?? "/bin/bash", timeout);
+            const dir = await worker.start(session, command, cwd, opts, shellPath);
             const result = await wait(id, session, dir, opts, args.background === true, after);
             if (typeof result === "number") return { exitCode: result };
             pi.appendEntry(namespace, dir);
@@ -194,7 +190,7 @@ export default function background(pi: ExtensionAPI) {
         };
         const tool = createBashToolDefinition(context.cwd, {
           ...shellOptions(shellCommandPrefix, shellPath),
-          ...(nested.has(id) || full ? {} : { operations }),
+          ...(direct && !full ? { operations } : {}),
         });
         try {
           return await tool.execute(id, args, signal, update, context);
