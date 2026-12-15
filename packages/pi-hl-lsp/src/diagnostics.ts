@@ -120,6 +120,9 @@ export function unionObservation(pulled: Observation, pushed: Observation): Obse
   const diagnostics = errorsFirst(unique).slice(0, shownLimit);
   return {
     ...pulled,
+    ...(pushed.evidence === "settled_unversioned" && pushed.reportedErrors > sharedErrors
+      ? { evidence: pushed.evidence, outcome: "partial" as const }
+      : {}),
     reportedCount,
     reportedErrors: pulled.reportedErrors + pushed.reportedErrors - sharedErrors,
     omitted: reportedCount - diagnostics.length,

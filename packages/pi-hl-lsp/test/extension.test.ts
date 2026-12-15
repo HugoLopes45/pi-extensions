@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, open, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -982,7 +982,7 @@ it("names renamed files relative to a symlinked session cwd", async () => {
 it("checks every file a rename changed for errors", async () => {
   const state = await renameSession("rename-errors");
   const note = (file: string) =>
-    `hl-lsp: 1 error in ${file}; no check ran before this edit, so it may be older\n1:1 error 2322 Untrusted diagnostic prose`;
+    `hl-lsp: 1 error in ${file}; no reliable pre-edit comparison, so it may be older\n1:1 error 2322 Untrusted diagnostic prose`;
   expect(
     await tool(state, "hl_lsp_rename", {
       file: "index.ts",
@@ -1161,7 +1161,7 @@ it("checks the moved file for errors", async () => {
       },
       {
         type: "text",
-        text: "hl-lsp: 1 error in util.ts; no check ran before this edit, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 1 error in util.ts; no reliable pre-edit comparison, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
@@ -1312,7 +1312,7 @@ it("checks the files a code action edited for errors", async () => {
       },
       {
         type: "text",
-        text: "hl-lsp: 1 error in index.ts; no check ran before this edit, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 1 error in index.ts; no reliable pre-edit comparison, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
@@ -1782,6 +1782,146 @@ it("keeps a valid session enable blocked without global project-execution consen
   });
 });
 
+function editOutput(result: Awaited<ReturnType<typeof tool>>) {
+  if (result?.role !== "toolResult" || result.isError)
+    throw new Error("Expected a successful native edit");
+  return result.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
+it("does not blame a native edit for an external error shifted by an inserted line", async () => {
+  const state = await session(true, "error-lines", { native: true });
+  await tool(state, "hl_lsp_diagnostics", { paths: ["index.ts"] });
+  await writeFile(join(state.cwd, "index.ts"), "ERROR\n");
+  const result = await tool(state, "edit", {
+    path: "index.ts",
+    edits: [{ oldText: "ERROR", newText: "header\nERROR" }],
+  });
+  expect(editOutput(result)).not.toContain("2322");
+});
+
+it("lists findings without attribution for a native write to a new file", async () => {
+  const state = await session(true, "error-lines", { native: true });
+  const result = await tool(state, "write", {
+    path: "new.ts",
+    content: "ERROR\n",
+  });
+  expect(editOutput(result)).toContain("may be older");
+});
+
+it.each(["caller-push", "caller-pull", "caller-batched"])(
+  "detects a broken caller after a native edit (%s)",
+  async (mode) => {
+    const state = await session(true, mode, { native: true });
+    await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+    const result = await tool(state, "edit", {
+      path: "index.ts",
+      edits: [{ oldText: "value = 1", newText: "value = 2" }],
+    });
+    expect(editOutput(result)).toContain("1 new error in caller.ts");
+  },
+);
+
+it.each(["caller-unversioned", "caller-mixed"])(
+  "shows an unversioned caller finding without blaming the edit (%s)",
+  async (mode) => {
+    const state = await session(true, mode, { native: true });
+    await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+    const result = await tool(state, "write", {
+      path: "index.ts",
+      content: "export {};\n",
+    });
+    expect(editOutput(result)).toContain("1 error in caller.ts");
+    expect(editOutput(result)).not.toContain("new error");
+  },
+);
+
+it.each(["error-lines", "pull-incomplete-sibling", "pull-truncated-sibling"])(
+  "does not attribute an error to one of two overlapping native edits (%s)",
+  async (mode) => {
+    const state = await session(true, mode, { native: true });
+    await writeFile(join(state.cwd, "index.ts"), "one\ntwo\n");
+    const calls = [
+      { oldText: "one", newText: "ERROR" },
+      { oldText: "two", newText: "comment" },
+    ].map((edit) => fauxToolCall("edit", { path: "index.ts", edits: [edit] }));
+    state.faux.setResponses([
+      fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await state.runtime.session.sendCustomMessage(
+      { customType: "test", content: "edit", display: false },
+      { triggerTurn: true },
+    );
+    const results = state.runtime.session.messages.filter(
+      (message) => message.role === "toolResult" && message.toolName === "edit",
+    );
+    expect(results).toHaveLength(2);
+    expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe("ERROR\ncomment\n");
+    const output = results.map(editOutput).join("\n");
+    expect(output.match(/error 2322/gu)).toHaveLength(mode === "pull-truncated-sibling" ? 2 : 1);
+    expect(output).not.toContain("new error");
+    expect(output).not.toContain("was not checked for errors");
+  },
+);
+
+it("checks an available pull caller even if a later reference is missing", async () => {
+  const state = await session(true, "caller-pull", { native: true });
+  await writeFile(join(state.cwd, "index.ts"), "export const value = 1; // fanout\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  const result = await tool(state, "write", {
+    path: "index.ts",
+    content: "export {};\n",
+  });
+  expect(editOutput(result)).toContain("1 new error in caller.ts");
+  expect(editOutput(result)).toContain("caller checks incomplete");
+});
+
+it("reports incomplete coverage for oversized symbol responses", async () => {
+  const state = await session(true, "caller-large", { native: true });
+  const result = await tool(state, "write", {
+    path: "index.ts",
+    content: "export {};\n",
+  });
+  expect(editOutput(result)).toContain("symbol limit");
+});
+
+it("checks multiple pull callers within one deadline before and after the edit", async () => {
+  const state = await session(true, "caller-pull", { native: true });
+  await writeFile(join(state.cwd, "index.ts"), "export const value = 1; // fanout\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  for (let i = 0; i < 8; i++) await writeFile(join(state.cwd, `more${i}.ts`), "value();\n");
+  const output = editOutput(
+    await tool(state, "write", { path: "index.ts", content: "export {};\n" }),
+  );
+  expect(output).toContain("1 new error in caller.ts");
+  expect(output).toContain("1 new error in more7.ts");
+  expect(output).not.toContain("timeout");
+});
+
+it("reports omitted callers when a native write removes an export", async () => {
+  const state = await session(true, "caller-push", { native: true });
+  await writeFile(join(state.cwd, "index.ts"), "export const value = 1; // fanout\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  for (let i = 0; i < 10; i++) await writeFile(join(state.cwd, `more${i}.ts`), "value();\n");
+  const result = await tool(state, "write", {
+    path: "index.ts",
+    content: "export {};\n",
+  });
+  expect(editOutput(result)).toContain("1 new error in caller.ts");
+  expect(editOutput(result)).toContain("2 more caller files");
+});
+
+it("does not report a pre-existing caller error for a private change", async () => {
+  const state = await session(true, "caller-push", { native: true });
+  await writeFile(join(state.cwd, "index.ts"), "const value = 2;\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  const result = await tool(state, "write", {
+    path: "index.ts",
+    content: "const value = 3;\n",
+  });
+  expect(editOutput(result)).not.toContain("2554");
+});
+
 it("appends an error that an edit introduces", async () => {
   const state = await session(true, "error-lines");
   await tool(state, "hl_lsp_diagnostics", { paths: ["index.ts"] });
@@ -1797,14 +1937,14 @@ it("appends an error that an edit introduces", async () => {
   });
 });
 
-it("does not call errors new when no check ran before the edit", async () => {
+it("compares the first edit without an explicit diagnostic call", async () => {
   const state = await session(true, "error-lines");
   expect(await tool(state, "edit", { path: "index.ts", text: "ERROR\nERROR\n" })).toMatchObject({
     content: [
       { type: "text", text: "Wrote index.ts" },
       {
         type: "text",
-        text: "hl-lsp: 2 errors in index.ts; no check ran before this edit, so some may be older\n1:1 error 2322 Untrusted diagnostic prose\n2:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 2 new errors in index.ts\n1:1 error 2322 Untrusted diagnostic prose\n2:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
@@ -1908,7 +2048,7 @@ it("leaves an edit's result unchanged while project execution is blocked", async
 
 it("says an edit was not checked when the server never answers, within the post-edit deadline", async () => {
   const state = await session(true, "silent");
-  const started = performance.now();
+  const started = Date.now();
   expect(await tool(state, "edit", { path: "index.ts", text: "ERROR\n" })).toMatchObject({
     content: [
       { type: "text", text: "Wrote index.ts" },
@@ -1916,9 +2056,13 @@ it("says an edit was not checked when the server never answers, within the post-
         type: "text",
         text: stringMatching(/^hl-lsp: index\.ts was not checked for errors: \S/u),
       },
+      { type: "text", text: "hl-lsp: pre-edit check incomplete: timeout" },
     ],
   });
-  expect(performance.now() - started).toBeLessThan(3500);
+  const finished = Date.now();
+  const { mtimeMs } = await stat(join(state.cwd, "index.ts"));
+  expect(mtimeMs - started).toBeLessThan(3500);
+  expect(finished - mtimeMs).toBeLessThan(3500);
 });
 
 it("appends new errors after a write too", async () => {
@@ -1928,7 +2072,7 @@ it("appends new errors after a write too", async () => {
       { type: "text", text: "Wrote index.ts" },
       {
         type: "text",
-        text: "hl-lsp: 1 error in index.ts; no check ran before this edit, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 1 new error in index.ts\n1:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
@@ -1963,7 +2107,7 @@ it.each([
   });
   expect(await readFile(join(state.cwd, path), "utf8")).toBe("  const untouched = 0;\n");
   expect(await readFile(join(state.cwd, target), "utf8")).toBe("const value = 2;\n");
-  expect(result).toMatchObject({ isError: false });
+  expect(editOutput(result)).toContain(`formatted ${target}`);
 });
 
 it("resolves parent segments before following a linked session cwd", async () => {
@@ -2079,7 +2223,7 @@ it("reports the format line before new errors", async () => {
       { type: "text", text: "hl-lsp: formatted index.ts (1 edits)" },
       {
         type: "text",
-        text: "hl-lsp: 1 error in index.ts; no check ran before this edit, so it may be older\n1:1 error 2322 Untrusted diagnostic prose",
+        text: "hl-lsp: 1 new error in index.ts\n1:1 error 2322 Untrusted diagnostic prose",
       },
     ],
   });
