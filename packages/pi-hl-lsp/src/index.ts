@@ -1,4 +1,6 @@
-import { relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   isEditToolResult,
@@ -58,6 +60,28 @@ const diagnosticsInput = Type.Object({
 });
 // Edit and write inputs come from the model, so the path is checked before use.
 const editedFile = Type.Object({ path: file });
+
+// Pi's native path resolver is private. Resolve ".." before routing follows a symlinked cwd.
+function mutationPath(pi: ExtensionAPI, cwd: string, tool: string, input: unknown) {
+  if (!Value.Check(editedFile, input)) return;
+  if (pi.getAllTools().find((item) => item.name === tool)?.sourceInfo.source !== "builtin")
+    return resolve(cwd, input.path);
+  return nativePath(cwd, input.path);
+}
+
+function nativePath(cwd: string, raw: string) {
+  const path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
+  if (path.startsWith("file://")) return resolve(fileURLToPath(path));
+  if (path === "~") return homedir();
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\")))
+    return join(homedir(), path.slice(2));
+  if (process.platform === "win32" && !path.includes("\\")) {
+    const drive = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/u;
+    if (drive.test(path)) return resolve(path.replace(drive, "$1:/$2"));
+  }
+  return isAbsolute(path) ? resolve(path) : resolve(cwd, path);
+}
+
 // Bounds the post-edit wait for formatting and, separately, for new errors; a server still starting keeps starting.
 const POST_EDIT_MS = 3000;
 const CHECKED_FILES_LIMIT = 10;
@@ -418,8 +442,9 @@ export default function hlLsp(pi: ExtensionAPI): void {
   pi.on("tool_result", async (event, ctx) => {
     if (event.isError || !(isEditToolResult(event) || isWriteToolResult(event))) return;
     const current = controller;
-    if (!current || !Value.Check(editedFile, event.input)) return;
-    const notes = await postEditNotes(current, ctx.cwd, event.input.path, ctx.signal);
+    const path = mutationPath(pi, ctx.cwd, event.toolName, event.input);
+    if (!current || !path) return;
+    const notes = await postEditNotes(current, ctx.cwd, path, ctx.signal);
     if (notes.length === 0) return;
     return {
       content: [...event.content, ...notes.map((text) => ({ type: "text" as const, text }))],
