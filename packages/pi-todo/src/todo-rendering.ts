@@ -1,6 +1,6 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { statusMark, type StatusKind } from "pi-hl-utils/ui";
+import { joinInline, widgetLines, statusMark, type StatusKind } from "pi-hl-utils/ui";
 
 import { openTasks, type Task } from "./todo-session.js";
 
@@ -8,6 +8,7 @@ const marks: Record<Task["status"], StatusKind> = {
   pending: "idle",
   active: "active",
   blocked: "warning",
+  failed: "failed",
   done: "done",
   cancelled: "stopped",
 };
@@ -63,23 +64,159 @@ export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
 export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<number, Task>) {
   if (!ctx.hasUI) return;
   const open = openTasks(tasks);
-  if (!open.length) {
+  const focus = open[0];
+  if (!focus) {
     ctx.ui.setWidget(key, undefined);
     return;
   }
-  const done = [...tasks.values()].filter((t) => t.status === "done").length;
-  const count = `${done}/${done + open.length}`;
-  const preview = open.slice(0, 3);
-  ctx.ui.setWidget(key, (tui, theme) => ({
-    invalidate() {},
-    render(width) {
-      const rows = width < 60 || tui.terminal.rows < 18 ? preview.slice(0, 1) : preview;
-      return rows.map((task, i) =>
-        truncateToWidth(
-          `${i === 0 ? theme.fg("accent", count) : " ".repeat(count.length)}  ${statusMark(theme, marks[task.status])} ${label(task)}`,
-          width,
-        ),
+  const size = tasks.size;
+  const { totals, count, failed, blocked, candidates } = summarize(tasks, open);
+  ctx.ui.setWidget(key, (tui, theme) => {
+    let frame: { width: number; height: number; lines: string[] } | undefined;
+    return {
+      invalidate() {
+        frame = undefined;
+      },
+      render(width) {
+        const height = tui.terminal.rows;
+        if (frame?.width !== width || frame.height !== height)
+          frame = { width, height, lines: renderFrame(width, height, focus) };
+        return frame.lines;
+      },
+    };
+
+    function renderFrame(width: number, height: number, focus: Task) {
+      const row = (task: Task) => {
+        const mark = statusMark(theme, marks[task.status]);
+        const title = task.status === "active" ? theme.bold(task.title) : task.title;
+        return (
+          mark +
+          " " +
+          theme.fg("dim", "#" + task.id) +
+          " " +
+          joinInline(theme, [title, task.reason])
+        );
+      };
+      if (width < 60 || height < 18) {
+        const issues = compactIssues(theme, failed, blocked);
+        const current = focus.status === "active" ? row(focus) : "/todo";
+        return [truncateToWidth(joinInline(theme, [issues || count, current]), width)];
+      }
+      // Two tasks in different phases need two headers and two task rows.
+      const budget = Math.max(4, Math.min(10, Math.floor(height / 4)) - 1);
+      const visible = preview(candidates, budget);
+      const counts = joinInline(theme, [
+        count + " done",
+        failed ? theme.fg("error", failed + " failed") : undefined,
+        blocked ? theme.fg("warning", blocked + " blocked") : undefined,
+        size > visible.length ? "+" + (size - visible.length) + " hidden" : undefined,
+        size > visible.length ? "/todo expand" : "/todo",
+      ]);
+      const rows = treeRows(theme, visible, totals, row);
+      return widgetLines(theme, { title: "Todo", counts, rows }).map((line) =>
+        truncateToWidth(line, width),
       );
-    },
-  }));
+    }
+  });
+}
+
+function compactIssues(theme: Theme, failed: number, blocked: number) {
+  return joinInline(theme, [
+    failed ? statusMark(theme, "failed") + failed : undefined,
+    blocked ? statusMark(theme, "warning") + blocked : undefined,
+  ]);
+}
+
+function treeRows(
+  theme: Theme,
+  visible: Task[],
+  totals: Map<Task["phase"], string>,
+  row: (task: Task) => string,
+) {
+  const groups = Map.groupBy(visible, (task) => task.phase);
+  let remaining = groups.size;
+  const rows: string[] = [];
+  for (const [phase, items] of groups) {
+    const last = --remaining === 0;
+    items.sort((a, b) => a.id - b.id);
+    rows.push(
+      theme.fg("muted", (last ? "└─ " : "├─ ") + (phase ?? "Tasks") + " " + totals.get(phase)),
+    );
+    for (const task of items) {
+      const indent = (last ? "   " : "│  ") + (task === items.at(-1) ? "└─ " : "├─ ");
+      rows.push(theme.fg("dim", indent) + row(task));
+    }
+  }
+  return rows;
+}
+
+function preview(candidates: Set<Task>, budget: number) {
+  const visible: Task[] = [];
+  const phases = new Set<Task["phase"]>();
+  for (const task of candidates) {
+    const cost = phases.has(task.phase) ? 1 : 2;
+    if (cost > budget) continue;
+    phases.add(task.phase);
+    visible.push(task);
+    budget -= cost;
+    if (!budget) break;
+  }
+  return visible;
+}
+
+interface Progress {
+  done: number;
+  total: number;
+}
+
+function progress(counts: Progress | undefined) {
+  return counts ? counts.done + "/" + counts.total : "";
+}
+
+function summarize(tasks: ReadonlyMap<number, Task>, open: Task[]) {
+  const totals = new Map<Task["phase"], Progress>();
+  const overall = { done: 0, total: 0 };
+  const recent: Task[] = [];
+  let lastDone: Task | undefined;
+  const issues = { failed: 0, blocked: 0 };
+  let failure: Task | undefined;
+  let blocker: Task | undefined;
+  for (const task of tasks.values()) {
+    let phase = totals.get(task.phase);
+    if (!phase) {
+      phase = { done: 0, total: 0 };
+      totals.set(task.phase, phase);
+    }
+    if (task.id > tasks.size - 9) recent.push(task);
+    if (task.status === "cancelled") continue;
+    phase.total++;
+    overall.total++;
+    if (task.status === "done") {
+      lastDone = task;
+      phase.done++;
+      overall.done++;
+    }
+    if (task.status === "failed") {
+      issues.failed++;
+      failure ??= task;
+    }
+    if (task.status === "blocked") {
+      issues.blocked++;
+      blocker ??= task;
+    }
+  }
+  const candidates = new Set(
+    [
+      ...open.slice(0, 2),
+      failure,
+      blocker,
+      lastDone,
+      ...open.slice(0, 9),
+      ...recent.toReversed(),
+    ].filter((task) => task !== undefined),
+  );
+  const labels = new Map(
+    Array.from(candidates, ({ phase }) => [phase, progress(totals.get(phase))]),
+  );
+  return { totals: labels, count: progress(overall), ...issues, candidates };
 }
