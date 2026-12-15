@@ -41,13 +41,17 @@ export async function searchEntries(
         signal,
       )
     : indexed.map(({ text }) => text.toLowerCase().indexOf(options.query.toLowerCase()));
-  const hits: string[] = [];
+  const sources: string[] = [];
+  const copies: string[] = [];
   for (let i = indexed.length - 1; i >= 0; i--) {
     const item = indexed[i];
     const index = indexes[i];
-    if (item && index !== undefined && index >= 0)
-      hits.push(`${item.entry.id} ${entryLabel(item.entry)}: ${snippet(item.text, index)}`);
+    if (!item || index === undefined || index < 0) continue;
+    const { entry, text } = item;
+    const group = isRecallResult(entry) ? copies : sources;
+    group.push(`${entry.id} ${entryLabel(entry)}: ${snippet(text, index)}`);
   }
+  const hits = sources.concat(copies);
   if (hits.length === 0) return "No entries match.";
   const offset = clamp(options.offset, 0, hits.length, 0);
   const limit = clamp(options.limit, 1, MAX_RESULTS, DEFAULT_RESULTS);
@@ -121,6 +125,14 @@ function regexIndexes(
       if (code !== 0) finish(() => reject(new Error(`Regex worker exited with code ${code}.`)));
     });
   });
+}
+
+function isRecallResult(entry: SessionEntry): boolean {
+  return (
+    entry.type === "message" &&
+    entry.message.role === "toolResult" &&
+    entry.message.toolName === "recall"
+  );
 }
 
 function entryLabel(entry: SessionEntry): string {
