@@ -83,7 +83,7 @@ After the agent finishes a turn, the Onlooker reviews it. Each finding has a sev
 
 Steering is Pi's native message queue: the agent reads the finding at its next step, without an abort. Findings are advice: the agent decides whether each applies. After a Concern or Blocker, in an interactive session, the Onlooker starts one hidden turn when the run ends (a Corrective Turn): the agent decides what to do with the findings, then continues your task. Set `correct` to `false` to turn this off. The Onlooker never blocks a tool and never overrides you. Failures pause it while the agent continues, except an exhausted consultation quota. A Review that ends without a report first gets one reminder to report.
 
-The agent can also ask the Onlooker a question with the `onlooker_ask` tool. The answer is plain Markdown and creates no finding. After 8 investigative calls, further calls are blocked and the model gets one turn to conclude. If it requests more tools on that turn, the consultation fails without pausing automatic Reviews. Supply the diff in the question or observed context for a change review: the Onlooker has no Git command tool.
+The agent can also ask the Onlooker a question with the `onlooker_ask` tool. The answer is plain Markdown and creates no finding. After 8 investigative calls or 90 s, the next tool request is blocked and the model gets one turn to conclude within the original 120 s. Neither a further tool request nor a timeout pauses automatic Reviews. A timeout reports the queue wait separately from the 120 s limit, plus the model, phase and tool count. Supply the diff in the question or observed context for a change review: the Onlooker has no Git command tool.
 
 ## Settings
 
