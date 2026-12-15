@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,6 +48,7 @@ import {
   planMove,
   type ChangedFile,
   type FileMove,
+  type SyncedDocument,
 } from "./rename.js";
 import { resolveRoute, serverDefinitions, type Route, type ServerDefinition } from "./routing.js";
 import { LanguageServer, type Initialization } from "./server.js";
@@ -96,6 +98,7 @@ type Instance = {
     edits: Map<string, number>;
     published: Map<string, { text: string; edits: number; observation: Observation }>;
     pending: Map<string, unknown>;
+    temporary: Set<string>;
     reads: number;
   };
 };
@@ -146,7 +149,7 @@ const method = {
 // No measurement supports 500 ms: one TypeScript sample sent a second publication for one edit 1136 ms after the first, so SETTLE_MS can miss it.
 const SETTLE_MS = 500;
 const QUIET_MS = 1000;
-// Each baseline is a short error-count map. An evicted file reports all its errors as new on its next edit.
+// Each baseline keeps error locations without retaining source text. An evicted file reports all its errors as new on its next edit.
 const BASELINE_LIMIT = 128;
 // Each retained publication holds a file's text, up to the 1 MiB snapshot limit.
 const RETAINED_LIMIT = 128;
@@ -360,6 +363,7 @@ function retainUnopened(
   value: unknown,
   signal: AbortSignal,
 ): void {
+  if (state.temporary.has(file)) return;
   const report = diagnosticResult(value, 0);
   // A versioned publication belongs to an earlier open of the file, not to its text on disk.
   if (report.outcome === "superseded" || report.evidence !== "unversioned_observation") return;
@@ -642,7 +646,7 @@ async function synchronize(
 
 function sendContent(
   instance: Instance,
-  document: Document,
+  document: Pick<Document, "uri" | "version" | "text">,
   language: string,
   changing: boolean,
   signal: AbortSignal,
@@ -805,19 +809,48 @@ async function unsynced(step: () => Promise<void>): Promise<string | undefined> 
 
 type Diagnostic = Observation["diagnostics"][number];
 
-// Errors are compared by code and message, so an error that moved still matches its earlier copy.
-function errorKey(item: Diagnostic): string {
-  return `${item.code ?? ""}\u0000${item.message}`;
-}
+type Baseline = Map<Diagnostic, { key: string; fromEnd: number }>;
 
-function errorCounts(diagnostics: Diagnostic[]): Map<string, number> {
-  const counts = new Map<string, number>();
+function errorLocations(diagnostics: Diagnostic[], text: string): Baseline {
+  const locations: Baseline = new Map();
+  const lines = text.split(lineBreak);
   for (const item of diagnostics) {
     if (item.severity !== 1) continue;
-    const key = errorKey(item);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+    const { line, character } = item.range.start;
+    const end = item.range.end;
+    const span = lines[line]?.slice(character, end.line === line ? end.character : undefined);
+    const anchor = span === undefined ? line : createHash("sha256").update(span).digest("hex");
+    locations.set(item, {
+      key: JSON.stringify([
+        item.code,
+        item.message,
+        anchor,
+        character,
+        end.line - line,
+        end.character,
+      ]),
+      fromEnd: lines.length - line,
+    });
   }
-  return counts;
+  return locations;
+}
+
+// A line inserted above an error shifts its line number but not its distance from the end.
+function addedErrors(shown: Diagnostic[], before?: Baseline, current?: Baseline) {
+  if (!before || !current) return shown;
+  const previous = [...before];
+  return shown.filter((item) => {
+    const location = current.get(item);
+    if (!location) return true;
+    const index = previous.findIndex(
+      ([old, anchor]) =>
+        anchor.key === location.key &&
+        (old.range.start.line === item.range.start.line || anchor.fromEnd === location.fromEnd),
+    );
+    if (index < 0) return true;
+    previous.splice(index, 1);
+    return false;
+  });
 }
 
 // Resolving fills in the edit of an action that the list answered without one.
@@ -834,8 +867,7 @@ async function resolvedAction(
 export class LspController {
   private readonly instances = new Map<string, Instance>();
   private readonly lifetime = new AbortController();
-  // Error counts of the last settled diagnostics observation of each file.
-  private readonly baseline = new Map<string, Map<string, number>>();
+  private readonly baseline = new Map<string, Baseline>();
   private generation = 0;
   private selected: { instance: Instance; document: Document } | undefined;
   private readonly definitions: ServerDefinition[];
@@ -953,6 +985,7 @@ export class LspController {
       edits: new Map(),
       published: new Map(),
       pending: new Map(),
+      temporary: new Set(),
       reads: 0,
     };
     const client = new LanguageServer(
@@ -1007,9 +1040,9 @@ export class LspController {
   }
 
   // Re-inserting moves the file to the newest position, so the first key is the least recently used.
-  private rememberBaseline(file: string, counts: Map<string, number>): void {
+  private rememberBaseline(file: string, locations: Baseline): void {
     this.baseline.delete(file);
-    this.baseline.set(file, counts);
+    this.baseline.set(file, locations);
     if (this.baseline.size <= BASELINE_LIMIT) return;
     const oldest = this.baseline.keys().next().value;
     if (oldest !== undefined) this.baseline.delete(oldest);
@@ -1121,7 +1154,8 @@ export class LspController {
       deadline,
       progress,
     );
-    if ("diagnostics" in result) this.rememberBaseline(route.file, errorCounts(result.diagnostics));
+    if ("diagnostics" in result)
+      this.rememberBaseline(route.file, errorLocations(result.diagnostics, text));
     return result;
   }
 
@@ -1153,13 +1187,7 @@ export class LspController {
         outcome: "unchecked",
         reason: "the server reported more errors than are compared",
       };
-    const seen = new Map<string, number>();
-    const errors = shown.filter((item) => {
-      const key = errorKey(item);
-      const count = (seen.get(key) ?? 0) + 1;
-      seen.set(key, count);
-      return count > (before?.get(key) ?? 0);
-    });
+    const errors = addedErrors(shown, before, this.baseline.get(route.file));
     // An unversioned list can precede the type check, so only a new error in it is evidence.
     if (result.evidence === "settled_unversioned" && errors.length === 0)
       return {
@@ -1169,7 +1197,42 @@ export class LspController {
     return { outcome: "checked", compared: before !== undefined, errors };
   }
 
-  // The server computes the edit; rename.ts checks it, and only then does any file change.
+  // Ask the server to bind each additional edit to the exact text held under Pi's mutation queue.
+  private confirmEdit(instance: Instance, deadline: AbortSignal, request: () => Promise<unknown>) {
+    return async (documents: SyncedDocument[]) => {
+      const opened: string[] = [];
+      try {
+        for (const { file, version, text } of documents) {
+          const route = await resolveRoute(file, this.cwd, this.definitions);
+          if (
+            route.outcome !== "completed" ||
+            route.server !== instance.server ||
+            route.root !== instance.root ||
+            instance.state.document?.file === file
+          )
+            return undefined;
+          const uri = pathToFileURL(file).href;
+          instance.state.temporary.add(file);
+          await sendContent(instance, { uri, version, text }, route.language, false, deadline);
+          opened.push(uri);
+        }
+        return await request();
+      } finally {
+        try {
+          await Promise.all(
+            opened.map((uri) =>
+              instance.client.notify("textDocument/didClose", {
+                textDocument: { uri },
+              }),
+            ),
+          );
+        } finally {
+          for (const { file } of documents) instance.state.temporary.delete(file);
+        }
+      }
+    };
+  }
+
   async rename(file: string, target: NavigationTarget, newName: string, signal?: AbortSignal) {
     const refusal = this.gate();
     if (refusal) return refusal;
@@ -1201,12 +1264,16 @@ export class LspController {
     const textDocument = { uri: document.uri };
     const refused = await prepareRefusal(instance, capabilities, textDocument, position, deadline);
     if (refused) return { ...route, outcome: "refused" as const, reason: refused };
-    const edit = await instance.client.request(
-      "textDocument/rename",
-      { textDocument, position, newName },
-      deadline,
+    const request = () =>
+      instance.client.request("textDocument/rename", { textDocument, position, newName }, deadline);
+    const applied = await applyWorkspaceEdit(
+      await request(),
+      await this.root(),
+      document,
+      undefined,
+      this.confirmEdit(instance, deadline, request),
+      "rename",
     );
-    const applied = await applyWorkspaceEdit(edit, await this.root(), document);
     if (applied.outcome !== "written") return { ...route, ...applied };
     return {
       ...route,
@@ -1280,36 +1347,42 @@ export class LspController {
     root: string,
     deadline: AbortSignal,
   ) {
-    const document =
-      instance.state.document?.file === route.file
-        ? await synchronize(
-            instance,
-            route,
-            await snapshot(route.file, deadline),
-            deadline,
-            supportsChange(capabilities),
-          )
-        : undefined;
+    // Close any previously open importer before confirming the import edits.
+    const document = await synchronize(
+      instance,
+      route,
+      await snapshot(route.file, deadline),
+      deadline,
+      supportsChange(capabilities),
+    );
     const files = [
       {
         oldUri: pathToFileURL(move.from).href,
         newUri: pathToFileURL(move.to).href,
       },
     ];
-    const edit = await instance.client.request("workspace/willRenameFiles", { files }, deadline);
-    const applied = await applyWorkspaceEdit(edit === null ? {} : edit, root, document, move);
+    const request = async () => {
+      const edit = await instance.client.request("workspace/willRenameFiles", { files }, deadline);
+      return edit === null ? {} : edit;
+    };
+    const applied = await applyWorkspaceEdit(
+      await request(),
+      root,
+      document,
+      move,
+      this.confirmEdit(instance, deadline, request),
+    );
     if (applied.outcome !== "written") return { ...route, ...applied };
     const reason = await unsynced(async () => {
       if (capabilities.workspace?.fileOperations?.didRename)
         await instance.client.notify("workspace/didRenameFiles", { files }, deadline);
-      if (document)
-        await synchronize(
-          instance,
-          { ...route, file: move.to },
-          await snapshot(move.to, deadline),
-          deadline,
-          false,
-        );
+      await synchronize(
+        instance,
+        { ...route, file: move.to },
+        await snapshot(move.to, deadline),
+        deadline,
+        false,
+      );
     });
     return {
       ...route,
@@ -1439,7 +1512,24 @@ export class LspController {
       : chosen;
     const edit = editOf(action);
     if (edit === undefined) return refuse(`Code action ${index} has no edit; commands are not run`);
-    const applied = await applyWorkspaceEdit(edit, await this.root(), listed.document);
+    const refresh = async () => {
+      const fresh = await this.listedActions(file, target, deadline);
+      if (!("actions" in fresh)) return undefined;
+      const next = fresh.actions[index - 1];
+      if (!next || next.title !== chosen.title) return undefined;
+      return editOf(
+        isResolvable(next, fresh.resolves)
+          ? await resolvedAction(fresh.instance.client, next, deadline)
+          : next,
+      );
+    };
+    const applied = await applyWorkspaceEdit(
+      edit,
+      await this.root(),
+      listed.document,
+      undefined,
+      this.confirmEdit(listed.instance, deadline, refresh),
+    );
     if (applied.outcome !== "written") return { ...listed.route, ...applied };
     return {
       ...listed.route,
