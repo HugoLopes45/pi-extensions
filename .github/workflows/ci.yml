@@ -42,7 +42,7 @@ jobs:
           for manifest in packages/*/package.json; do
             if [ "$(jq -r '.private // false' "$manifest")" = true ]; then continue; fi
             package=$(jq -r .name "$manifest")
-            if ! grep -F "| [$package](packages/$package#readme)" README.md | grep -F "\`pi install npm:$package\`" > /dev/null; then
+            if ! grep -F "| [$package](${manifest%/*}#readme)" README.md | grep -F "\`pi install npm:$package\`" > /dev/null; then
               echo "README.md needs an Extensions row for $package with \`pi install npm:$package\`." >&2
               exit 1
             fi
@@ -109,7 +109,8 @@ jobs:
         name: Check the packages whose oldest supported Pi is ${{ matrix.pi }}
         run: |
           filters=$(jq --raw-output --arg pi ">=$PI_VERSION" 'select(.engines.pi == $pi) | "--filter=\(.name)"' packages/*/package.json)
-          pnpm $filters run check
+          mapfile -t args <<< "$filters"
+          pnpm "${args[@]}" run check
         env:
           PI_VERSION: ${{ matrix.pi }}
       - if: matrix.pi == 'latest'
@@ -194,7 +195,7 @@ jobs:
               exit 1
             fi
             if [ "$status" = 404 ] || [ "$tag_status" = 2 ]; then
-              packages=$(jq --compact-output --arg package "$package" '. + [$package]' <<< "$packages")
+              packages=$(jq --compact-output --arg package "$package" --arg directory "${manifest%/*}" '. + [{$package, $directory}]' <<< "$packages")
             fi
           done
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
@@ -208,7 +209,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.plan.outputs.packages) }}
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
     concurrency:
       group: release-${{ matrix.package }}
       cancel-in-progress: false
@@ -217,7 +218,7 @@ jobs:
       id-token: write # npm trusted publishing and provenance
     defaults:
       run:
-        working-directory: packages/${{ matrix.package }}
+        working-directory: ${{ matrix.directory }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
