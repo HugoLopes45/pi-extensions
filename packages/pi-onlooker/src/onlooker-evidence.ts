@@ -70,11 +70,12 @@ export function seedNote(seed: ContextSeed, total: number, budget: number): stri
   const omitted = total - seed.kept.length;
   if (!omitted && !seed.shortened) return "";
   const ranges: string[] = [];
+  let first: number | undefined;
   for (const [index, position] of seed.kept.entries()) {
-    if (seed.kept[index - 1] === position - 1) continue;
-    let last = position;
-    while (seed.kept.includes(last + 1)) last++;
-    ranges.push(last === position ? `${position + 1}` : `${position + 1}–${last + 1}`);
+    first ??= position;
+    if (seed.kept[index + 1] === position + 1) continue;
+    ranges.push(first === position ? `${position + 1}` : `${first + 1}–${position + 1}`);
+    first = undefined;
   }
   return [
     ` To fit the seed budget (${budget} tokens), it keeps the messages at positions ${ranges.join(", ") || "none"} of the ${total} in the observed context`,
@@ -134,14 +135,14 @@ function chooseSeedUnits(
  */
 export function selectContextSeed(
   context: Pick<Context, "systemPrompt" | "tools" | "messages">,
-  options: { budgetTokens: number; origins?: readonly string[] } & ProjectionOptions,
+  options: {
+    budgetTokens: number;
+    origins?: readonly string[];
+  } & ProjectionOptions,
 ): ContextSeed {
   const { messages } = context;
   const observedSetup = projectObservedSetup(context);
-  const projected = messages.map((message): EvidenceItem[] => {
-    const item = projectEvidenceItem(message, options);
-    return item ? [item] : [];
-  });
+  const projected: EvidenceItem[][] = [];
   // Fall back to the converted role only when no converted user message has a known origin.
   const origins = options.origins?.some(
     (origin, index) => messages[index]?.role === "user" && origin !== "unknown",
@@ -151,9 +152,10 @@ export function selectContextSeed(
   const isRequest = (index: number) =>
     origins ? origins[index] === "user" : messages[index]?.role === "user";
   // Units: a message, with any tool results that follow it.
-  const starts = messages.flatMap((message, index) =>
-    index === 0 || message.role !== "toolResult" ? [index] : [],
-  );
+  const starts: number[] = [];
+  messages.forEach((message, index) => {
+    if (index === 0 || message.role !== "toolResult") starts.push(index);
+  });
   const units = starts.map((start, index) => ({
     start,
     end: starts[index + 1] ?? messages.length,
@@ -161,7 +163,16 @@ export function selectContextSeed(
   const unitAt = (position: number) => units.findLastIndex((unit) => unit.start <= position);
   const content = (unit: number) => {
     const { start, end } = units[unit] ?? { start: 0, end: 0 };
-    return projected.slice(start, end).flat();
+    // Required units are matched by item identity. Project only units reached by the budget walk.
+    const cached = projected[unit];
+    if (cached) return cached;
+    const items: EvidenceItem[] = [];
+    for (const message of messages.slice(start, end)) {
+      const item = projectEvidenceItem(message, options);
+      if (item) items.push(item);
+    }
+    projected[unit] = items;
+    return items;
   };
   const summary = options.origins?.indexOf("compactionSummary") ?? -1;
   const request = messages.findIndex((_message, index) => index > summary && isRequest(index));

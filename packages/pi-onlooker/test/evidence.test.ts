@@ -242,6 +242,28 @@ it.each([
   expect(seed.kept[1]).toBeGreaterThan(1);
 });
 
+it("does not cap old tool results that the seed cannot reach", () => {
+  const messages = conversation(200, (index) => `result ${index} ${"x".repeat(8000)}`);
+  let caps = 0;
+  const seed = selectContextSeed(
+    { ...transcript, messages },
+    {
+      budgetTokens: 6000,
+      toolResultCap: {
+        limit: 4000,
+        marker: (n) => {
+          caps++;
+          return `cut ${n}`;
+        },
+      },
+    },
+  );
+  const included = seed.messages.filter((message) => message.role === "toolResult").length;
+  expect(included).toBeGreaterThan(0);
+  // At most one extra turn is inspected to find the budget boundary.
+  expect(caps).toBeLessThanOrEqual(included + 1);
+});
+
 it("seeds the whole conversation when it fits the budget", () => {
   const messages = conversation(3, (index) => `result ${index}`);
   const seed = selectContextSeed({ ...transcript, messages }, { budgetTokens: 1_000_000 });

@@ -96,7 +96,8 @@ export default function onlooker(pi: ExtensionAPI): void {
     activeMenu?.refresh();
     if (!footer) return;
     const root: OnlookerActivity | undefined =
-      observer?.status ?? (observed && error ? { state: "paused", name: displayName } : undefined);
+      observer?.activity ??
+      (observed && error ? { state: "paused", name: displayName } : undefined);
     try {
       footer.setStatus("onlooker", onlookerFooterText(root, footer.theme));
     } catch {

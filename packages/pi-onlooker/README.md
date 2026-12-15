@@ -48,12 +48,13 @@ You need Pi 1.5.1 or later and Node.js 22.19 or later.
 
 ## Footer
 
-| Footer                           | State                                                                     |
-| -------------------------------- | ------------------------------------------------------------------------- |
-| `○  Onlooker · claude-haiku-4-5` | Waiting for the next Review; dim indicator.                               |
-| `●  Onlooker · claude-haiku-4-5` | Reviewing or answering `onlooker_ask`; colored activity indicator.        |
-| `!  Onlooker · claude-haiku-4-5` | Paused; warning-colored indicator. See `/onlooker status` for the reason. |
-| nothing                          | Off.                                                                      |
+| Footer                                        | State                                       |
+| --------------------------------------------- | ------------------------------------------- |
+| `○  Onlooker · claude-haiku-4-5`              | Waiting for the next Review; dim indicator. |
+| `●  Onlooker · reviewing · claude-haiku-4-5`  | Reviewing a turn automatically.             |
+| `●  Onlooker · consulting · claude-haiku-4-5` | Answering `onlooker_ask`.                   |
+| `!  Onlooker · paused · claude-haiku-4-5`     | See `/onlooker status` for the reason.      |
+| nothing                                       | Off.                                        |
 
 The footer uses the configured display name and shows the model without its provider. The backlog count stays in `/onlooker status`, not in the footer.
 
