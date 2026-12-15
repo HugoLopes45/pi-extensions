@@ -615,11 +615,12 @@ export async function recoverInterruptedEdits(): Promise<string[]> {
 }
 
 async function recoverJournal(entry: string): Promise<string | undefined> {
-  const contents = await readFile(entry, "utf8");
   let record: unknown;
   try {
-    record = JSON.parse(contents);
+    record = JSON.parse(await readFile(entry, "utf8"));
   } catch (error) {
+    // Another session can finish its edit between readdir and readFile.
+    if (isMissingPath(error)) return undefined;
     if (!(error instanceof SyntaxError)) throw error;
     return `The LSP edit journal ${entry} contains malformed JSON; it was kept.`;
   }
