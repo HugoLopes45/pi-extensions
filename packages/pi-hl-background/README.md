@@ -1,0 +1,74 @@
+# pi-hl-background: keep working during long Bash commands
+
+**Pi can continue a conversation while a download, build or test runs.**
+
+From the repository root:
+
+```bash
+pi -e ./packages/pi-hl-background
+```
+
+Ask Pi to run a long command in the background. Open `/bg` to see the result.
+
+## Why pi-hl-background
+
+- Send the current command to the background with Alt+G. The command keeps its original deadline and does not restart.
+- See elapsed time, progress and an estimated time remaining when the output provides enough percentage samples.
+- Resume the same saved Pi session to recover jobs and receive notices for commands that finished while Pi was closed.
+
+## Quick start
+
+Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and GNU coreutils (`timeout` or `gtimeout`) on macOS or Linux.
+
+1. Check `tmux -V` and `timeout --version` or `gtimeout --version`. On macOS, Homebrew provides `tmux` and `coreutils`.
+2. Load the extension without another Bash replacement. If either prerequisite is missing, Pi warns you and keeps its native Bash.
+3. Ask Pi to run `sleep 45; echo finished` with Bash. After 30 seconds the tool returns a job number.
+4. Type a new request or use `/bg` to check the job.
+
+## Commands
+
+| Action | Result                                                                       |
+| ------ | ---------------------------------------------------------------------------- |
+| Alt+G  | Move the oldest pending foreground Bash call to the background.              |
+| `/bg`  | Select a job to inspect the last 4 KiB, find the full log or confirm a stop. |
+
+## How it works
+
+The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. Direct calls start in a private detached tmux server. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode use Pi's local Bash backend and stay synchronous.
+
+The agent can set `background: true` on Bash to get a job number immediately. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
+
+Pi groups nearby completions. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
+
+## Settings
+
+Set the handoff delay in Pi settings. Use a number from 0.01 to 86400 seconds.
+
+```json
+{
+  "pi-hl-background": { "afterSeconds": 30 }
+}
+```
+
+A Bash timeout still applies from launch. For example, a 2400-second timeout does not restart after the 30-second handoff. GNU timeout normally returns exit 124 on expiration.
+
+## Limits
+
+- Direct Bash calls incur tmux startup overhead and see the tmux environment. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
+- Job output stays in private `/tmp/hl-bg-*` directories. Logs may contain sensitive data and grow without a size limit. The operating system can remove them. Jobs do not survive a reboot.
+- A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
+- This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/HugoLopes45/pi-extensions/blob/main/CONTRIBUTING.md) for setup, checks and releases. Report bugs on [GitHub Issues](https://github.com/HugoLopes45/pi-extensions/issues), and vulnerabilities through [SECURITY.md](https://github.com/HugoLopes45/pi-extensions/blob/main/SECURITY.md).
+
+## Author
+
+Built by [Hugo Lopes](https://github.com/HugoLopes45), a senior frontend developer based in Paris, passionate about AI and agent harnesses.
+
+## License
+
+[MIT](LICENSE)
+
+[1 more lines in file. Use offset=273 to continue.]
