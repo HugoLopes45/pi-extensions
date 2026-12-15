@@ -98,7 +98,7 @@ jobs:
           done
           for package in $packages; do
             version=$(npm view "$package@$PI_VERSION" version)
-            yq --inplace ".overrides[\"$package\"] = \"$version\"" pnpm-workspace.yaml
+            yq --inplace ".overrides[\"$package\"] = \"$version\" | (.overrides[] | key) style=\"double\"" pnpm-workspace.yaml
           done
           pnpm install --no-frozen-lockfile --ignore-scripts
         env:
