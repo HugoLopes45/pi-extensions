@@ -158,6 +158,11 @@ const renameModes = new Set<string | undefined>([
   "rename-versioned",
   "rename-overlap",
   "rename-stale",
+  "rename-unverified",
+  "rename-responsive",
+  "rename-diverging",
+  "rename-probe-stale",
+  "rename-wrong-version",
   "rename-resource",
   "rename-outside",
   "rename-prepare-null",
@@ -408,20 +413,54 @@ connection.onRequest("textDocument/formatting", (params: unknown): object[] => {
       return indent.length === 0 ? [] : [replaceAt(index, 0, indent.length, "")];
     });
 });
+const openText = new Map<string, string>();
+function importEdit(uri: string, name: string) {
+  if (mode === "rename-unverified") return replaceAt(0, 9, 14, name);
+  const lines = openText.get(uri)?.split("\n") ?? [];
+  const line = lines.findIndex((text) => text.includes("value"));
+  return replaceAt(
+    Math.max(0, line),
+    9,
+    14,
+    mode === "rename-diverging" && line > 0 ? "unexpected" : name,
+  );
+}
+
+const openVersions = new Map<string, number>();
+function workspaceChanges(changes: Record<string, object[]>) {
+  const entries = Object.entries(changes);
+  if (mode === "rename-probe-stale") {
+    if (![...openText.values()].some((text) => text.startsWith("\n"))) return { changes };
+    return {
+      documentChanges: entries.map(([uri, edits]) => ({
+        textDocument: { uri, version: uri.endsWith("index.ts") ? 7 : null },
+        edits,
+      })),
+    };
+  }
+  if (
+    ["rename-unverified", "rename-responsive", "rename-diverging"].includes(mode ?? "") ||
+    (mode !== "rename-versioned" && !entries.every(([uri]) => openVersions.has(uri)))
+  )
+    return { changes };
+  return {
+    documentChanges: entries.map(([uri, edits]) => ({
+      textDocument: {
+        uri,
+        version: mode === "rename-wrong-version" ? 1 : (openVersions.get(uri) ?? null),
+      },
+      edits,
+    })),
+  };
+}
+
 // index.ts holds `const value = 1;` and other.ts holds `import { value } from "./index";`.
 connection.onRequest("textDocument/rename", (params: unknown): object => {
   if (!Value.Check(renameRequest, params)) throw new Error("Invalid rename fixture request");
   const { uri } = params.textDocument;
   const sibling = new URL("./other.ts", uri).href;
   const local = replaceAt(0, 6, 11, params.newName);
-  const imported = replaceAt(0, 9, 14, params.newName);
-  if (mode === "rename-versioned")
-    return {
-      documentChanges: [
-        { textDocument: { uri, version: 1 }, edits: [local] },
-        { textDocument: { uri: sibling, version: null }, edits: [imported] },
-      ],
-    };
+  const imported = importEdit(sibling, params.newName);
   if (mode === "rename-overlap")
     return { changes: { [uri]: [local, replaceAt(0, 8, 10, params.newName)] } };
   if (mode === "rename-stale")
@@ -433,7 +472,7 @@ connection.onRequest("textDocument/rename", (params: unknown): object => {
     const changes: Record<string, object[]> = { [uri]: [local] };
     for (let index = 0; index < 11; index += 1)
       changes[new URL(`./other${index}.ts`, uri).href] = [imported];
-    return { changes };
+    return workspaceChanges(changes);
   }
   // Past the 1 MiB snapshot limit, so the file is written but cannot be read back.
   if (mode === "rename-huge")
@@ -448,7 +487,7 @@ connection.onRequest("textDocument/rename", (params: unknown): object => {
         [outsideUri(uri)]: [replaceAt(0, 0, 4, params.newName)],
       },
     };
-  return { changes: { [uri]: [local], [sibling]: [imported] } };
+  return workspaceChanges({ [uri]: [local], [sibling]: [imported] });
 });
 // Call hierarchy items are named after the item they answer for, so a test sees which item was sent.
 function callItem(name: string, uri: string, line: number, character: number) {
@@ -501,11 +540,9 @@ connection.onRequest("workspace/willRenameFiles", (params: unknown): object | nu
   if (mode === "rename-file-null") return null;
   const [moved] = params.files;
   if (moved === undefined) throw new Error("willRenameFiles fixture request has no file");
-  return {
-    changes: {
-      [new URL("./index.ts", moved.oldUri).href]: [replaceAt(0, 23, 28, "./util")],
-    },
-  };
+  return workspaceChanges({
+    [new URL("./index.ts", moved.oldUri).href]: [replaceAt(0, 23, 28, "./util")],
+  });
 });
 // The first action takes its title from the diagnostics the request carried; the third needs resolve.
 connection.onRequest("textDocument/codeAction", (params: unknown): object[] => {
@@ -586,28 +623,42 @@ function errorLines(value: unknown): object[] {
     : Value.Check(changedText, value)
       ? value.contentChanges[0].text
       : "";
-  return text.split("\n").flatMap((line) => {
-    if (line.includes("ERROR")) return [finding(2322)];
+  return text.split("\n").flatMap((line, index) => {
+    if (line.includes("ERROR")) {
+      const error = finding(2322);
+      error.range.start.line = index;
+      error.range.end.line = index;
+      return [error];
+    }
     if (line.includes("WARN")) return [{ ...finding(2322), severity: 2 }];
     return [];
   });
 }
 function reportedFindings(value: unknown): object[] {
   if (
-    mode === "error-lines" ||
-    mode === "slow-error-lines" ||
-    mode === "format-errors" ||
-    mode === "rename-errors" ||
-    mode === "rename-file-errors" ||
+    [
+      "error-lines",
+      "slow-error-lines",
+      "format-errors",
+      "rename-errors",
+      "rename-file-errors",
+    ].includes(mode ?? "") ||
     codeActionModes.has(mode)
   )
     return errorLines(value);
+  if (
+    mode === "rename-diverging" &&
+    Value.Check(openedText, value) &&
+    value.textDocument.text.startsWith("\n")
+  )
+    return [finding(2322)];
   const code = reportedCodes.get(mode);
   return code === undefined ? [] : [finding(code)];
 }
 // Modes whose publication carries the document version, so an empty list proves a clean file, and the code each mode reports.
 const versionedModes = new Set<string | undefined>([
   "versioned",
+  "rename-responsive",
   "rename-errors",
   "rename-changes",
   "rename-versioned",
@@ -700,6 +751,8 @@ function silent(uri: string, changed: boolean): boolean {
 async function publishDiagnostics(value: unknown, changed: boolean) {
   if (!Value.Check(opened, value)) throw new Error("Invalid didOpen fixture message");
   const { uri, version } = value.textDocument;
+  openVersions.set(uri, version);
+  if (Value.Check(openedText, value)) openText.set(uri, value.textDocument.text);
   synchronized = uri;
   if (silent(uri, changed)) return;
   if (mode === "slow-error-lines") await delay(1000);
@@ -917,7 +970,9 @@ connection.onNotification("textDocument/didChange", async (value: unknown) => {
   if (syncLog && Value.Check(opened, value)) log(`didChange ${value.textDocument.version}`);
   await publishDiagnostics(value, true);
 });
-connection.onNotification("textDocument/didClose", () => {
+connection.onNotification("textDocument/didClose", (value: unknown) => {
+  if (Value.Check(Type.Object({ textDocument: Type.Object({ uri: Type.String() }) }), value))
+    openVersions.delete(value.textDocument.uri);
   if (syncLog) log("didClose");
 });
 connection.onNotification("test/invalid-progress", async () => {

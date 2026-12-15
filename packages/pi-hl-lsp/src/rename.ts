@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import {
   access,
   chmod,
   constants,
   link,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -16,6 +17,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 import { getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { errorText } from "pi-hl-utils/errors";
@@ -69,7 +71,16 @@ type Target = {
   version: number | null | undefined;
   edits: Edit[];
 };
-type Planned = Target & { original: string; text: string; mode: number };
+type Planned = Target & {
+  original: string;
+  text: string;
+  mode: number;
+  backup: string;
+};
+type Refresh = (documents: SyncedDocument[]) => Promise<unknown>;
+
+// Temporary opens must never reuse the version from a previous confirmation.
+let confirmationVersion = 1_000_000_000;
 
 // Written before the first file changes and removed after the last step, so a killed apply can be undone.
 const journal = Type.Object({
@@ -77,36 +88,119 @@ const journal = Type.Object({
   files: Type.Array(
     Type.Object({
       file: Type.String(),
+      backup: Type.Optional(Type.String()),
       original: Type.String(),
       text: Type.String(),
     }),
   ),
-  move: Type.Optional(Type.Object({ from: Type.String(), to: Type.String() })),
+  move: Type.Optional(
+    Type.Object({
+      from: Type.String(),
+      to: Type.String(),
+      backup: Type.Optional(Type.String()),
+    }),
+  ),
 });
 type Journal = Static<typeof journal>;
 type Group = { uri: string; version: number | null | undefined; edits: Edit[] };
 
-// Thrown before any write; it becomes a refusal of the whole edit.
 class Refusal extends Error {}
 
-// Validates the edit, then plans and writes each file under its queue; the move runs once all files are written.
-// After writes begin, failure leaves the journal for manual recovery.
 export async function applyWorkspaceEdit(
   response: unknown,
   root: string,
   synced: SyncedDocument | undefined,
   move?: FileMove,
+  refresh?: Refresh,
+  operation?: "rename",
 ): Promise<ApplyOutcome> {
   try {
     const targets = await targetsOf(response, root);
-    return await queued(targets.map((target) => target.file).toSorted(), async () => {
+    const files = new Set(targets.map((target) => target.file));
+    if (move) {
+      files.add(move.from);
+      files.add(move.to);
+    }
+    return await queued([...files].toSorted(), async () => {
       const planned = await planAll(targets, root, synced);
+      if (refresh) await confirmTargets(planned, root, synced, refresh, operation);
+      if (move) await checkMove(move, root);
       return writeAll(planned, root, move);
     });
   } catch (error) {
     if (error instanceof Refusal) return { outcome: "refused", reason: error.message };
     throw error;
   }
+}
+
+function matchTargets(
+  planned: Planned[],
+  fresh: Target[],
+  documents: SyncedDocument[],
+  synced: SyncedDocument | undefined,
+  offset: number,
+) {
+  const mismatch =
+    "Cannot verify the workspace edit against the open file versions; no files written";
+  if (fresh.length !== planned.length) throw new Refusal(mismatch);
+  const versions = new Map(documents.map(({ file, version }) => [file, version]));
+  let unversioned = false;
+  for (const original of planned) {
+    const target = fresh.find(({ file }) => file === original.file);
+    if (!target) throw new Refusal(mismatch);
+    const version = versions.get(original.file);
+    const expected =
+      offset && version !== undefined
+        ? original.edits.map((edit) => shiftEdit(edit, offset))
+        : original.edits;
+    if (!isDeepStrictEqual(target.edits, expected)) throw new Refusal(mismatch);
+    if (version === undefined) checkSynced(target, original.original, synced, original.file);
+    else if (target.version == null) unversioned = true;
+    else if (target.version !== version) throw new Refusal(mismatch);
+  }
+  return unversioned;
+}
+
+function shiftEdit(edit: Edit, offset: number) {
+  const { start, end } = edit.range;
+  return {
+    ...edit,
+    range: {
+      start: { ...start, line: start.line + offset },
+      end: { ...end, line: end.line + offset },
+    },
+  };
+}
+
+async function confirmTargets(
+  planned: Planned[],
+  root: string,
+  synced: SyncedDocument | undefined,
+  refresh: Refresh,
+  operation?: "rename",
+) {
+  const documents = planned
+    .filter(({ file }) => file !== synced?.file)
+    .map(({ file, original }) => ({
+      file,
+      text: original,
+      version: confirmationVersion++,
+    }));
+  if (!documents.length) return;
+  const fresh = await targetsOf(await refresh(documents), root);
+  if (matchTargets(planned, fresh, documents, synced, 0)) {
+    if (operation !== "rename")
+      throw new Refusal("Cannot verify additional file versions; no files written");
+    // A cached reply cannot track a fresh displacement. Only the original edits reach disk.
+    const offset = randomInt(1, 33);
+    const shifted = documents.map(({ file, text }) => ({
+      file,
+      text: "\n".repeat(offset) + text,
+      version: confirmationVersion++,
+    }));
+    matchTargets(planned, await targetsOf(await refresh(shifted), root), shifted, synced, offset);
+  }
+  for (const target of planned) await checkOriginal(target.file, target.original);
 }
 
 async function targetsOf(response: unknown, root: string): Promise<Target[]> {
@@ -216,6 +310,7 @@ async function planAll(
       original,
       text: applyEdits(original, target.edits, name),
       mode: (await stat(target.file)).mode,
+      backup: backupPath(target.file),
     });
   }
   return planned;
@@ -306,9 +401,44 @@ export async function planMove(from: string, newPath: string, root: string): Pro
   }
 }
 
-export async function moveFile({ from, to }: FileMove): Promise<void> {
-  await mkdir(dirname(to), { recursive: true });
-  // link fails on an existing destination, so a file created since planning is never replaced.
+async function checkMove({ from, to }: FileMove, root: string): Promise<void> {
+  try {
+    const existing = await lstat(to).catch((error: unknown) => {
+      if (isMissingPath(error)) return undefined;
+      throw error;
+    });
+    if (existing) throw new Refusal("Destination already exists");
+    const parent = dirname(to);
+    await mkdir(parent, { recursive: true });
+    if ((await realpath(parent)) !== parent) throw new Refusal("Destination directory changed");
+    await access(parent, constants.W_OK | constants.X_OK);
+    await access(dirname(from), constants.W_OK | constants.X_OK);
+    if ((await stat(from)).dev !== (await stat(parent)).dev)
+      throw new Refusal("The move would cross file systems");
+  } catch (error) {
+    throw new Refusal(`Cannot move to ${relative(root, to)}: ${errorText(error)}`);
+  }
+}
+
+function backupPath(file: string) {
+  return join(dirname(file), `.hl-lsp-${randomUUID()}.bak`);
+}
+
+// Never roll back over a path recreated by another writer.
+async function restore(file: string, backup: string, cause: unknown): Promise<never> {
+  try {
+    await link(backup, file);
+    await unlink(backup);
+  } catch (error) {
+    throw new Error(`${errorText(cause)}. Inspect ${backup}: ${errorText(error)}`, {
+      cause: error,
+    });
+  }
+  throw cause;
+}
+
+export async function moveFile({ from, to }: FileMove, backup = backupPath(from)): Promise<void> {
+  await access(dirname(from), constants.W_OK | constants.X_OK);
   await link(from, to).catch((error: unknown) => {
     const code = error instanceof Error && "code" in error ? error.code : undefined;
     if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP")
@@ -320,12 +450,16 @@ export async function moveFile({ from, to }: FileMove): Promise<void> {
       );
     throw error;
   });
+  await rename(from, backup);
   try {
-    await unlink(from);
+    const original = await lstat(backup, { bigint: true });
+    const moved = await lstat(to, { bigint: true });
+    if (original.dev !== moved.dev || original.ino !== moved.ino)
+      throw new Error("The move source or destination changed during the move");
   } catch (error) {
-    await unlink(to);
-    throw error;
+    return restore(from, backup, error);
   }
+  await unlink(backup);
 }
 
 function isMissingPath(error: unknown): boolean {
@@ -356,14 +490,39 @@ function journalDir(): string {
   return join(getAgentDir(), "hl-lsp", "journal");
 }
 
-// Replaces the file in one step, so a killed process leaves either the old or the new text, never a part.
-async function replaceFile(file: string, text: string, mode?: number): Promise<void> {
+async function checkOriginal(file: string, original: string): Promise<void> {
+  if (!(await readFile(file)).equals(Buffer.from(original)))
+    throw new Refusal(`${file} changed after planning; kept the newer save`);
+}
+
+// Capture the actual displaced file. Publishing by link cannot overwrite a concurrent save.
+async function publish(target: Planned, temporary: string) {
+  const { file, backup, original } = target;
+  // Both publication and restoration need hard links. Probe before removing the live path.
+  const probe = `${temporary}.probe`;
+  await link(temporary, probe);
+  await unlink(probe);
+  await checkOriginal(file, original);
+  await rename(file, backup);
+  try {
+    await checkOriginal(backup, original);
+    await link(temporary, file);
+  } catch (error) {
+    return restore(file, backup, error);
+  }
+  await checkOriginal(backup, original);
+  await unlink(backup);
+}
+
+async function replaceFile(file: string, text: string, target?: Planned): Promise<void> {
   const temporary = `${file}.hl-lsp-${randomUUID()}`;
   try {
     await writeFile(temporary, text);
     // Set after the write: a mode given to writeFile is reduced by the umask.
-    if (mode !== undefined) await chmod(temporary, mode);
-    await rename(temporary, file);
+    if (target) {
+      await chmod(temporary, target.mode);
+      await publish(target, temporary);
+    } else await rename(temporary, file);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -377,17 +536,18 @@ async function writeAll(
 ): Promise<ApplyOutcome> {
   const record: Journal = {
     pid: process.pid,
-    files: planned.map(({ file, original, text }) => ({
+    files: planned.map(({ file, original, text, backup }) => ({
+      backup,
       file,
       original,
       text,
     })),
-    ...(move && { move }),
+    ...(move && { move: { ...move, backup: backupPath(move.from) } }),
   };
   await mkdir(journalDir(), { recursive: true });
   const entry = join(journalDir(), `${randomUUID()}.json`);
   await replaceFile(entry, JSON.stringify(record));
-  const outcome = await writeJournaled(planned, root, move, entry);
+  const outcome = await writeJournaled(planned, root, record.move, entry);
   if (outcome.outcome === "written") await unlink(entry);
   return outcome;
 }
@@ -395,14 +555,14 @@ async function writeAll(
 async function writeJournaled(
   planned: Planned[],
   root: string,
-  move: FileMove | undefined,
+  move: Journal["move"],
   entry: string,
 ): Promise<ApplyOutcome> {
   const attempted: Planned[] = [];
   for (const target of planned) {
     attempted.push(target);
     try {
-      await replaceFile(target.file, target.text, target.mode);
+      await replaceFile(target.file, target.text, target);
     } catch (error) {
       return failed(
         `Could not write ${relative(root, target.file)}: ${errorText(error)}.`,
@@ -413,7 +573,7 @@ async function writeJournaled(
     }
   }
   try {
-    if (move) await moveFile(move);
+    if (move) await moveFile(move, move.backup);
   } catch (error) {
     return failed(`${errorText(error)}.`, attempted, root, entry);
   }
@@ -455,14 +615,29 @@ export async function recoverInterruptedEdits(): Promise<string[]> {
 }
 
 async function recoverJournal(entry: string): Promise<string | undefined> {
-  const record: unknown = JSON.parse(await readFile(entry, "utf8"));
+  const contents = await readFile(entry, "utf8");
+  let record: unknown;
+  try {
+    record = JSON.parse(contents);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return `The LSP edit journal ${entry} contains malformed JSON; it was kept.`;
+  }
   if (!Value.Check(journal, record))
     return `The LSP edit journal ${entry} is invalid; it was kept.`;
   if (running(record.pid)) return undefined;
   const paths = new Set(record.files.map(({ file }) => file));
+  const backups = record.files.map(({ file, backup }) => ({ file, backup }));
   if (record.move) {
+    backups.push({ file: record.move.from, backup: record.move.backup });
     paths.add(record.move.from);
     paths.add(record.move.to);
   }
-  return `Interrupted LSP edit. Inspect: ${[...paths].join(", ")}. Review the edit journal: ${entry}.`;
+  const notices = [`Interrupted LSP edit. Inspect: ${[...paths].join(", ")}.`];
+  for (const { file, backup } of backups) {
+    if (backup && (await realpathOrMissing(backup)))
+      notices.push(`${file} was moved to ${backup}. Compare both paths before restoring.`);
+  }
+  notices.push(`Review the edit journal: ${entry}.`);
+  return notices.join(" ");
 }
