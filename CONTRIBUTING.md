@@ -23,7 +23,7 @@ Lint rules apply to source and tests alike, including the `typescript/no-unsafe-
 
 Each package must declare `"type": "module"` in its `package.json`; otherwise, TypeScript `NodeNext` treats its `.ts` files as CommonJS and rejects `import` and `export`.
 
-`.github/workflows/ci.yml` runs `pnpm run verify` on Node 22 and 24, checks each package against its minimum Pi version and the latest Pi, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
+`.github/workflows/ci.yml` runs `pnpm run verify` on Node 22 and 24, checks each package against its minimum Pi version and the latest Pi, with every `@earendil-works/*` package of that Pi release pinned, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
 
 ## Rules
 
@@ -61,9 +61,8 @@ Write one paragraph per line. Use `bash` for shell code blocks. Link to files ou
 1. Create `packages/<extension>/` with the same layout as the other packages: `extensions/index.ts` as the entry, modules in `src/`, tests in `test/`, and `README.md`, `CHANGELOG.md` and `LICENSE`.
 2. Copy `package.json` from another package, then change `name`, `description`, `keywords`, `homepage` and `repository.directory`. Keep `"version": "0.1.0"`, `"type": "module"`, the `check` and `prepublishOnly` scripts, `files`, the `pi` manifest and the Pi peer dependencies at `"*"`. Set `engines.pi` to the oldest supported Pi, for example `">=1.5.1"`: CI checks the package on that version and on the latest.
 3. Add `tsconfig.json` with `{"extends": "../../tsconfig.json", "include": ["extensions", "src", "test"]}`, and adjust `include` to the folders of the package.
-4. In `.github/workflows/ci.yml`, add each `@earendil-works/*` package that the extension depends on to `PI_PACKAGES`, so the Pi version jobs pin it.
-5. In the root `README.md`, add one row to the Extensions table. Until the first release, write `Not released yet` in the Install column.
-6. Run `pnpm install` and `pnpm run verify`.
+4. In the root `README.md`, add one row to the Extensions table, with `pi install npm:<extension>` in the Install column. CI fails when a public package has no such row.
+5. Run `pnpm install` and `pnpm run verify`.
 
 The first npm version of a new package is published by hand, because the trusted publisher is configured in the package settings on npmjs.com, which exist only after a first publication. After it, configure the trusted publisher as described in [Releases](#releases); later versions are published by CI. CI also creates the missing tag and GitHub release of the version published by hand.
 
@@ -77,7 +76,7 @@ Versions and changelogs are managed with [Changesets](https://github.com/changes
 
 1. In each pull request that changes what users get, run `pnpm changeset`. Select the packages, the bump (`patch` for a fix, `minor` for a new feature, `major` for a breaking change) and write one sentence a user understands. Commit the file it creates in `.changeset/`. Pi shows this sentence to users after `pi update`.
 2. After the merge, CI on `main` opens or updates the `Version Packages` pull request. It bumps each `package.json` version and writes the `CHANGELOG.md` entries from the changesets.
-3. GitHub holds the CI run of `Version Packages` until the owner approves it, because `github-actions[bot]` opened the pull request. Approve the run on the pull request, then merge it when you want to release.
+3. Merge the `Version Packages` pull request when you want to release.
 4. Approve the `npm` environment deployment in the CI run on `main`.
 
 After the checks pass on `main`, the `Plan releases` job of `.github/workflows/ci.yml` lists each package whose `package.json` version is not on npm or has no tag. A package with `"private": true`, such as shared code bundled into the extensions, is never released. For each one, the `Release` job publishes it with trusted publishing if npm does not have it yet, then creates the tag `<package>@vX.Y.Z` and a GitHub release with its changelog entry. Do not edit versions or `CHANGELOG.md` entries by hand.
