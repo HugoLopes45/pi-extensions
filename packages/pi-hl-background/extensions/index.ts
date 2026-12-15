@@ -114,11 +114,14 @@ export default function background(pi: ExtensionAPI) {
   pi.on("tool_result", (event) => {
     nested.delete(event.toolCallId);
   });
+  function moveForeground(ctx: ExtensionContext) {
+    const move = pending.values().next().value;
+    if (move) move();
+    else ctx.ui.notify("No direct Bash call to move. Run long commands outside codemode.");
+  }
   pi.registerShortcut("alt+g", {
     description: "Move foreground Bash to the background",
-    handler: () => {
-      pending.values().next().value?.();
-    },
+    handler: moveForeground,
   });
   function restore(ctx: ExtensionContext, session: string) {
     jobs.length = 0;
@@ -148,6 +151,10 @@ export default function background(pi: ExtensionAPI) {
       throw new Error("Background requires Pi's structured Bash output schema.");
     const wrapper = defineTool({
       ...native,
+      promptGuidelines: [
+        ...(native.promptGuidelines ?? []),
+        "Use bash directly for long commands and waits, not inside codemode. Only direct calls can move to the background. Set background: true for known long waits.",
+      ],
       outputSchema: Type.Union([
         native.outputSchema,
         Type.Object({ background: jobSchema, output: Type.String() }),
@@ -225,29 +232,33 @@ export default function background(pi: ExtensionAPI) {
     jobs[index] = undefined;
   }
   pi.registerCommand("bg", {
-    description: "View background output or stop a running job",
-    async handler(_args, ctx) {
-      const rows = list();
-      if (!rows.length) {
-        ctx.ui.notify("No background jobs");
-        return;
-      }
-      const selected = await ctx.ui.select("Background", rows);
-      if (!selected) return;
-      const index = rows.indexOf(selected);
-      const dir = jobs[index];
-      if (!dir) return;
-      const action = await ctx.ui.select(selected, [
-        "Show output",
-        status(dir) === "running" ? "Stop" : "Remove",
-      ]);
-      if (action === "Show output") ctx.ui.notify(details(dir));
-      if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
-      if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
-        remove(dir, index, ctx);
-      }
+    description: "View or stop jobs. Use /bg now to move foreground Bash to the background.",
+    async handler(args, ctx) {
+      if (args.trim() === "now") return moveForeground(ctx);
+      await showJobs(ctx);
     },
   });
+  async function showJobs(ctx: ExtensionContext) {
+    const rows = list();
+    if (!rows.length) {
+      ctx.ui.notify("No background jobs");
+      return;
+    }
+    const selected = await ctx.ui.select("Background", rows);
+    if (!selected) return;
+    const index = rows.indexOf(selected);
+    const dir = jobs[index];
+    if (!dir) return;
+    const action = await ctx.ui.select(selected, [
+      "Show output",
+      status(dir) === "running" ? "Stop" : "Remove",
+    ]);
+    if (action === "Show output") ctx.ui.notify(details(dir));
+    if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
+    if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
+      remove(dir, index, ctx);
+    }
+  }
   const tool = defineTool({
     name: "background",
     label: "Background",

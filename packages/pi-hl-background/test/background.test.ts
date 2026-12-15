@@ -398,7 +398,7 @@ it("reports jobs completed while Pi was closed on resume", async () => {
   expect(await next.call("background", { id: 1 })).toContain("offline");
 });
 
-it("offers Alt G for manual handoff without taking word left", async () => {
+it.each(["shortcut", "/bg now"])("moves a running command with %s", async (action) => {
   const { session, call } = await start();
   const runner = session.extensionRunner;
   const keys = runner.getShortcuts({});
@@ -415,7 +415,8 @@ it("offers Alt G for manual handoff without taking word left", async () => {
   });
   const result = call("bash", { command: "echo ready; sleep 2" });
   await ready.promise;
-  await shortcut.handler(runner.createContext());
+  if (action === "shortcut") await shortcut.handler(runner.createContext());
+  else await session.prompt(action);
   expect(await result).toContain("Background #1");
   await call("background", { id: 1, stop: true });
 });
