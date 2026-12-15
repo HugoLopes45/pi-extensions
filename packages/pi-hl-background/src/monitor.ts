@@ -51,7 +51,7 @@ function progress(dir: string) {
 export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   const active = new Map<number, { close: () => void; display: ReturnType<typeof progress> }>();
   let ticker: NodeJS.Timeout | undefined;
-  const notices = new Map<string, string>();
+  const notices = new Map<string, { text: string; wake: number | undefined }>();
   const delivered = new Set(
     ctx.sessionManager
       .getEntries()
@@ -61,7 +61,12 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   );
   let timer: NodeJS.Timeout | undefined;
   let revision = 0;
-  let wake: number | undefined;
+  function seen(dir: string) {
+    if (delivered.has(dir)) return;
+    pi.appendEntry(reported, dir);
+    delivered.add(dir);
+    notices.delete(dir);
+  }
 
   function render() {
     if (!ctx.hasUI) return;
@@ -89,18 +94,18 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   }
   function flush() {
     timer = undefined;
-    const triggerTurn = wake === revision && !ctx.hasPendingMessages();
+    if (!notices.size) return;
+    const batch = [...notices.values()];
+    const triggerTurn = batch.some((item) => item.wake === revision) && !ctx.hasPendingMessages();
     pi.sendMessage(
       {
         customType: key,
-        content: [...notices.values()].join("\n"),
+        content: batch.map((item) => item.text).join("\n"),
         display: true,
       },
       { triggerTurn, deliverAs: "followUp" },
     );
-    for (const dir of notices.keys()) pi.appendEntry(reported, dir);
-    notices.clear();
-    wake = undefined;
+    for (const dir of notices.keys()) seen(dir);
   }
   function track(dir: string, id: number, restored = false) {
     if (delivered.has(dir)) return;
@@ -122,11 +127,16 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
           return;
         }
         close();
-        notices.set(
-          dir,
-          "Background #" + id + ": " + result + ". Use background with id " + id + " for output.",
-        );
-        if (!restored && result !== "stopped" && started === revision) wake = started;
+        if (delivered.has(dir)) return;
+        if (result === "stopped") {
+          seen(dir);
+          return;
+        }
+        notices.set(dir, {
+          text:
+            "Background #" + id + ": " + result + ". Use background with id " + id + " for output.",
+          wake: restored ? undefined : started,
+        });
         timer ??= setTimeout(flush, 100);
       } catch (error) {
         failed(error);
@@ -136,7 +146,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       const result = status(dir);
       if (result !== "running") {
         ctx.ui.notify("Background #" + id + ": " + result + ". Use /bg for output.");
-        pi.appendEntry(reported, dir);
+        seen(dir);
         return;
       }
     }
@@ -148,6 +158,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     check();
   }
   return {
+    seen,
     track,
     newPrompt() {
       revision++;

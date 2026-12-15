@@ -2,11 +2,13 @@ import {
   createBashToolDefinition,
   defineTool,
   type ExtensionAPI,
+  type ExtensionContext,
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
 import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
 import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
-import { Type } from "typebox";
+import { registerSteering, watchSteering } from "pi-hl-utils/steering";
+import { Type, type Static } from "typebox";
 
 import { start, backend, status, tail, foreground, owned, stop } from "../src/job.js";
 import { key as namespace, monitor } from "../src/monitor.js";
@@ -23,11 +25,36 @@ const config = defineLayeredSettings({
   ),
 });
 
-class Promoted extends Error {}
+const jobSchema = Type.Object({
+  id: Type.Integer(),
+  log_path: Type.String(),
+  reason: Type.Union([
+    Type.Literal("requested"),
+    Type.Literal("threshold"),
+    Type.Literal("shortcut"),
+    Type.Literal("steer"),
+  ]),
+});
+type Job = Static<typeof jobSchema>;
+class Promoted extends Error {
+  constructor(
+    readonly job: Job,
+    readonly output: string,
+  ) {
+    super(
+      "Background #" +
+        job.id +
+        " running (" +
+        job.reason +
+        "). Do not poll. Continue independent work. Use background for output or to stop this job.",
+    );
+  }
+}
 function message(text: string) {
   return { content: [{ type: "text" as const, text }], details: undefined };
 }
 export default function background(pi: ExtensionAPI) {
+  registerSteering(pi);
   const jobs: (string | undefined)[] = [];
   let observer: ReturnType<typeof monitor> | undefined;
   pi.on("before_agent_start", (event) => {
@@ -38,6 +65,39 @@ export default function background(pi: ExtensionAPI) {
     observer = undefined;
   });
   const pending = new Map<string, () => void>();
+  async function wait(
+    id: string,
+    session: string,
+    dir: string,
+    opts: Parameters<BashOperations["exec"]>[2],
+    requested: boolean,
+    after: number,
+  ) {
+    const move = Promise.withResolvers<void>();
+    const steer = watchSteering(session);
+    let reason: Job["reason"] = requested ? "requested" : "threshold";
+    function promote(cause: Job["reason"]) {
+      reason = cause;
+      move.resolve();
+    }
+    pending.set(id, () => promote("shortcut"));
+    if (steer.signal.aborted) promote("steer");
+    else
+      steer.signal.addEventListener("abort", () => promote("steer"), {
+        once: true,
+      });
+    // Let immediate shell failures return as ordinary tool results.
+    const timer = setTimeout(move.resolve, requested ? 150 : after * 1000);
+    try {
+      const code = await foreground(dir, opts, move.promise);
+      if (code === 124 && opts.timeout) throw new Error("timeout:" + opts.timeout);
+      return code ?? reason;
+    } finally {
+      steer.dispose();
+      clearTimeout(timer);
+      pending.delete(id);
+    }
+  }
   const nested = new Set<string>();
   pi.on("tool_call", (event) => {
     if (event.toolName === "bash" && event.parentToolCallId) nested.add(event.toolCallId);
@@ -51,10 +111,9 @@ export default function background(pi: ExtensionAPI) {
       pending.values().next().value?.();
     },
   });
-  pi.on("session_start", (_event, ctx) => {
-    const session = ctx.sessionManager.getSessionId();
+  function restore(ctx: ExtensionContext, session: string) {
     jobs.length = 0;
-    observer = monitor(pi, ctx);
+    const observer = monitor(pi, ctx);
     for (const entry of ctx.sessionManager.getEntries()) {
       if (
         entry.type === "custom" &&
@@ -66,19 +125,31 @@ export default function background(pi: ExtensionAPI) {
         if (dir) observer.track(dir, jobs.length, true);
       }
     }
+    return observer;
+  }
+  pi.on("session_start", (_event, ctx) => {
+    const session = ctx.sessionManager.getSessionId();
+    const current = restore(ctx, session);
+    observer = current;
     const bash = pi.getAllTools().find((tool) => tool.name === "bash");
     if (!bash?.sourceInfo.path.startsWith("builtin:")) return;
     const timeout = backend();
     if (!timeout) {
       ctx.ui.notify(
-        "Background disabled: install tmux and GNU coreutils (timeout or gtimeout). Bash is unchanged.",
+        "Background disabled: install tmux and a compatible timeout or gtimeout. Bash is unchanged.",
         "warning",
       );
       return;
     }
     const native = createBashToolDefinition(ctx.cwd);
+    if (!native.outputSchema)
+      throw new Error("Background requires Pi's structured Bash output schema.");
     const wrapper = defineTool({
       ...native,
+      outputSchema: Type.Union([
+        native.outputSchema,
+        Type.Object({ background: jobSchema, output: Type.String() }),
+      ]),
       parameters: Type.Object({
         ...native.parameters.properties,
         background: Type.Optional(
@@ -96,24 +167,16 @@ export default function background(pi: ExtensionAPI) {
         const operations: BashOperations = {
           async exec(command, cwd, opts) {
             const dir = start(session, command, cwd, opts, shellPath ?? "/bin/bash", timeout);
-            if (!args.background) {
-              const move = Promise.withResolvers<void>();
-              pending.set(id, move.resolve);
-              const timer = setTimeout(move.resolve, after * 1000);
-              try {
-                const exitCode = await foreground(dir, opts, move.promise);
-                if (exitCode !== undefined) {
-                  if (exitCode === 124 && opts.timeout) throw new Error("timeout:" + opts.timeout);
-                  return { exitCode };
-                }
-              } finally {
-                clearTimeout(timer);
-                pending.delete(id);
-              }
-            }
+            const result = await wait(id, session, dir, opts, args.background === true, after);
+            if (typeof result === "number") return { exitCode: result };
             pi.appendEntry(namespace, dir);
-            observer?.track(dir, jobs.push(dir));
-            throw new Promoted("Background #" + jobs.length + " running");
+            const job = {
+              id: jobs.push(dir),
+              reason: result,
+              log_path: dir + "/output",
+            };
+            current.track(dir, job.id);
+            throw new Promoted(job, tail(dir));
           },
         };
         const tool = createBashToolDefinition(context.cwd, {
@@ -124,7 +187,14 @@ export default function background(pi: ExtensionAPI) {
         try {
           return await tool.execute(id, args, signal, update, context);
         } catch (error) {
-          if (error instanceof Promoted) return message(error.message);
+          if (error instanceof Promoted)
+            return {
+              ...message([error.message, error.output].filter(Boolean).join("\n")),
+              structuredContent: {
+                background: error.job,
+                output: error.output,
+              },
+            };
           throw error;
         }
       },
@@ -134,8 +204,11 @@ export default function background(pi: ExtensionAPI) {
   function list() {
     return jobs.map((path, i) => "#" + (i + 1) + " " + (path ? status(path) : "unavailable"));
   }
-  function details(dir: string) {
-    return status(dir) + " " + dir + "/output\n" + tail(dir);
+  function details(dir: string, fromAgent = false) {
+    const result = status(dir);
+    const output = tail(dir);
+    if (fromAgent && result !== "running") observer?.seen(dir);
+    return result + " " + dir + "/output\n" + output;
   }
   pi.registerCommand("bg", {
     description: "View background output or stop a running job",
@@ -172,7 +245,7 @@ export default function background(pi: ExtensionAPI) {
       if (!dir && (id || cancel))
         throw new Error("Unknown background job. List jobs before selecting an id.");
       if (dir && cancel) stop(dir);
-      const text = dir ? details(dir) : list().join("\n") || "No background jobs";
+      const text = dir ? details(dir, true) : list().join("\n") || "No background jobs";
       return Promise.resolve(message(text));
     },
   });

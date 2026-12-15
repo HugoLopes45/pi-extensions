@@ -38,11 +38,19 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
     compaction: { keepRecentTokens: 100, reserveTokens: 1000 },
   };
   const settingsManager = SettingsManager.inMemory(settings);
+  const bashResults: unknown[] = [];
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: cwd,
     settingsManager,
     noExtensions: true,
+    extensionFactories: [
+      (pi) => {
+        pi.on("tool_result", (event) => {
+          if (event.toolName === "bash") bashResults.push(event.structuredContent);
+        });
+      },
+    ],
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
@@ -107,10 +115,71 @@ async function start(afterSeconds = 30, manager = SessionManager.inMemory(import
     call,
     faux,
     notices,
+    bashResults,
     close,
     widget: (width: number) => render(width),
   };
 }
+
+async function interrupt(behavior: "steer" | "followUp") {
+  const { session, faux, bashResults } = await start();
+  const ready = Promise.withResolvers<void>();
+  session.subscribe((event) => {
+    if (
+      event.type === "tool_execution_update" &&
+      JSON.stringify(event.partialResult).includes("working")
+    )
+      ready.resolve();
+  });
+  faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall("bash", {
+        command: "echo working; sleep 1; echo finished",
+      }),
+    ),
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("done"),
+  ]);
+  const run = session.prompt("run");
+  await ready.promise;
+  await session.prompt("new task", { streamingBehavior: behavior });
+  await run;
+  const result = session.messages.find((m) => m.role === "toolResult");
+  if (result?.role !== "toolResult") throw new Error("Missing tool result");
+  return { result, bashResults };
+}
+it("keeps foreground Bash synchronous for a follow-up", async () => {
+  const { result } = await interrupt("followUp");
+  expect(JSON.stringify(result.content)).toContain("finished");
+  expect(JSON.stringify(result.content)).not.toContain("Background");
+});
+it("hands foreground Bash off immediately for a steer", async () => {
+  const { result, bashResults } = await interrupt("steer");
+  expect(bashResults[0]).toMatchObject({
+    background: { id: 1, reason: "steer" },
+  });
+  expect(JSON.stringify(result.content)).toContain("working");
+  expect(JSON.stringify(result.content)).not.toContain("finished");
+});
+
+it("returns fast failures without creating a job or another turn", async () => {
+  const { call } = await start();
+  const result = await call("bash", {
+    command: "echo failed; exit 7",
+    background: true,
+  });
+  expect(result).toContain("failed");
+  expect(result).toContain("code 7");
+  expect(await call("background", {})).toContain("No background jobs");
+});
+
+it("avoids a second notice for a result already inspected by the agent", async () => {
+  const { session, call } = await start();
+  await call("bash", { command: "sleep 0.6; echo result", background: true });
+  await expect.poll(() => call("background", { id: 1 }), { interval: 20 }).toContain("exit 0");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(0);
+});
 
 it("hands off once without replacing the shell deadline", async () => {
   const { call } = await start(0.1);
@@ -155,7 +224,7 @@ it("keeps ids stable when an earlier log is unavailable", async () => {
   const { session, call } = await start();
   session.sessionManager.appendCustomEntry("pi-hl-background", "/tmp/not-an-owned-job");
   await session.reload();
-  expect(await call("bash", { command: "echo second", background: true })).toContain(
+  expect(await call("bash", { command: "sleep 0.6; echo second", background: true })).toContain(
     "Background #2",
   );
   expect(await call("background", { id: 1 })).toContain("Unknown");

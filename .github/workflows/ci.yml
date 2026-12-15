@@ -47,14 +47,6 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Prepare pinned DAP integration fixture
         run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
-      - name: Prepare background integration tests
-        run: &prepare-background |
-          timeout --version
-          if ! command -v tmux; then
-            brew=/home/linuxbrew/.linuxbrew/bin/brew
-            "$brew" install tmux
-            ln -s "$("$brew" --prefix tmux)/bin/tmux" "$GITHUB_WORKSPACE/packages/pi-hl-background/node_modules/.bin/tmux"
-          fi
       - run: pnpm run verify
 
   # Each package declares its oldest supported Pi in engines.pi. It is checked on that version and on the latest.
@@ -102,8 +94,6 @@ jobs:
           PI_VERSION: ${{ matrix.pi }}
       - name: Prepare pinned DAP integration fixture
         run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
-      - name: Prepare background integration tests
-        run: *prepare-background
       - if: matrix.pi != 'latest'
         name: Check the packages whose oldest supported Pi is ${{ matrix.pi }}
         run: |
@@ -240,9 +230,6 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
       - run: corepack enable pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - if: matrix.package == 'pi-hl-background'
-        name: Prepare background integration tests
-        run: *prepare-background
       - if: matrix.package == 'pi-hl-dap'
         name: Prepare pinned DAP integration fixture
         run: node scripts/fetch-vscode-js-debug.mjs

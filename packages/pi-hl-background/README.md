@@ -18,7 +18,7 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 
 ## Quick start
 
-Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and GNU coreutils (`timeout` or `gtimeout`) on macOS or Linux.
+Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and a compatible `timeout` or `gtimeout` (GNU or uutils coreutils) on macOS or Linux.
 
 1. Check `tmux -V` and `timeout --version` or `gtimeout --version`. On macOS, Homebrew provides `tmux` and `coreutils`.
 2. Load the extension without another Bash replacement. If either prerequisite is missing, Pi warns you and keeps its native Bash.
@@ -36,9 +36,9 @@ Use Node.js 22.19 or later, Pi 1.7.0 or later, tmux and GNU coreutils (`timeout`
 
 The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. Direct calls start in a private detached tmux server. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode use Pi's local Bash backend and stay synchronous.
 
-The agent can set `background: true` on Bash to get a job number immediately. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
+A priority message (steer) moves pending direct Bash calls to the background so Pi can act on the message. A follow-up waits. With `background: true`, Bash waits up to 150 ms for an immediate result before returning a job number. The handoff includes recent output, a log path and a reason: requested, threshold, shortcut or steer. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
 
-Pi groups nearby completions. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
+Pi groups nearby completions and skips notifications for stopped jobs or final results the agent has already inspected. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
 
 ## Settings
 
@@ -50,7 +50,7 @@ Set the handoff delay in Pi settings. Use a number from 0.01 to 86400 seconds.
 }
 ```
 
-A Bash timeout still applies from launch. For example, a 2400-second timeout does not restart after the 30-second handoff. GNU timeout normally returns exit 124 on expiration.
+A Bash timeout still applies from launch. For example, a 2400-second timeout does not restart after the 30-second handoff. The timeout utility normally returns exit 124 on expiration.
 
 ## Limits
 

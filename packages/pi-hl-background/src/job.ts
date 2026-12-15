@@ -23,10 +23,13 @@ export type Options = Parameters<BashOperations["exec"]>[2];
 
 export function backend() {
   if (spawnSync("tmux", ["-V"]).status !== 0) return undefined;
-  return ["timeout", "gtimeout"].find((name) => {
-    const version = spawnSync(name, ["--version"], { encoding: "utf8" });
-    return version.status === 0 && version.stdout.includes("GNU coreutils");
-  });
+  // Probe the invocation we need. Ubuntu ships uutils, macOS often has gtimeout.
+  return ["timeout", "gtimeout"].find(
+    (name) =>
+      spawnSync(name, ["-k", "2", "0", "/bin/sh", "-c", "exit 37"], {
+        timeout: 2000,
+      }).status === 37,
+  );
 }
 
 // The supervisor owns the timeout even when Pi exits. Never interpolate user input in its script.
