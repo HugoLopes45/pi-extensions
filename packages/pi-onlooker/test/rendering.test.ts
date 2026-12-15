@@ -524,10 +524,10 @@ describe("Onlooker footer", () => {
   const waiting = "<dim>○</dim>  <dim>onlooker</dim>";
 
   it.each(["reviewing", "consulting"] as const)(
-    "shows the shared activity mark without a backlog while %s",
+    "names the activity without a backlog while %s",
     (state) => {
       const activity = { state, backlog: 2 };
-      expect(onlookerFooterText(activity, tagged)).toBe(watching);
+      expect(onlookerFooterText(activity, tagged)).toBe(`${watching}<dim> · </dim>${state}`);
     },
   );
 
@@ -537,13 +537,15 @@ describe("Onlooker footer", () => {
       `${waiting}<dim> · </dim>claude-haiku-4-5`,
     );
     expect(onlookerFooterText({ state: "reviewing", effectiveModel }, tagged)).toBe(
-      `${watching}<dim> · </dim>claude-haiku-4-5`,
+      `${watching}<dim> · </dim>reviewing<dim> · </dim>claude-haiku-4-5`,
     );
   });
 
   it("shows a pause icon without its reason and retains the model", () => {
     expect(
       onlookerFooterText({ state: "paused", effectiveModel: "anthropic/claude-haiku-4-5" }, tagged),
-    ).toBe("<warning>!</warning>  <dim>onlooker</dim><dim> · </dim>claude-haiku-4-5");
+    ).toBe(
+      "<warning>!</warning>  <dim>onlooker</dim><dim> · </dim>paused<dim> · </dim>claude-haiku-4-5",
+    );
   });
 });

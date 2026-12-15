@@ -456,9 +456,7 @@ export class OnlookerObserver {
     return this.running ? "reviewing" : "armed";
   }
 
-  get status() {
-    const runtime = this.runtime;
-    const accounting = sessionAccounting(runtime);
+  get activity() {
     const actualModel = this.runtime?.session.model;
     const observedModel = this.observed.model;
     const inheritedModel = observedModel ? `${observedModel.provider}/${observedModel.id}` : null;
@@ -468,8 +466,15 @@ export class OnlookerObserver {
     return {
       name: this.config.name,
       state: this.state(),
-      backlog: this.completed - this.reviewed,
       effectiveModel,
+    };
+  }
+
+  get status() {
+    const accounting = sessionAccounting(this.runtime);
+    return {
+      ...this.activity,
+      backlog: this.completed - this.reviewed,
       effectiveThinkingLevel: this.runtime?.session.thinkingLevel ?? this.config.thinkingLevel,
       cost: accounting.cost,
       spend: structuredClone(this.spend),
@@ -1157,7 +1162,7 @@ export class OnlookerObserver {
       const phase = consultation.usage ? "response" : "preparation";
       consultation.cancellation.abort(
         new Error(
-          `Onlooker consultation deadline exceeded after ${reviewTimeoutMs} ms (queue: ${consultation.started - queued} ms, model: ${this.status.effectiveModel}, phase: ${phase}, tools: ${consultation.calls}/${maxToolCalls}). Retry with a narrower question or supply the diff.`,
+          `Onlooker consultation deadline exceeded after ${reviewTimeoutMs} ms (queue: ${consultation.started - queued} ms, model: ${this.activity.effectiveModel}, phase: ${phase}, tools: ${consultation.calls}/${maxToolCalls}). Retry with a narrower question or supply the diff.`,
         ),
       );
     }, reviewTimeoutMs);
