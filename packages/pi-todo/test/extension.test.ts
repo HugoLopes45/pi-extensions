@@ -161,6 +161,197 @@ it("rejects a malformed batch without adding its valid prefix", async () => {
   expect(await call({ action: "list" })).toBe("No tasks.");
 });
 
+it("keeps a failed task distinct across reload and clears its reason on retry", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Build", "Review"] });
+  await agent.call({ action: "fail", id: 1 });
+  expect(await agent.call({ action: "list" })).toContain("1 active: Build");
+  await agent.call({
+    action: "update",
+    updates: [{ action: "fail", id: 1, reason: "Tests failed" }],
+  });
+  await agent.session.reload();
+  expect(await agent.call({ action: "list" })).toBe(
+    "2 active: Review\n1 failed: Build (Tests failed)",
+  );
+  await agent.call({ action: "done", id: 2 });
+  await work(agent, [writes(12)]);
+  expect(
+    agent.session.messages.some((m) => m.role === "custom" && m.customType === "hl-todo-progress"),
+  ).toBe(false);
+  expect(await agent.call({ action: "start", id: 1 })).toBe("1 active: Build");
+});
+
+it.each(["block", "fail"])(
+  "requires a restart after %s before completion, even in a batch",
+  async (action) => {
+    const { call } = await start();
+    await call({ action: "add", tasks: ["Build", "Test"] });
+    await call({ action, id: 1, reason: "Missing input" });
+    const before = await call({ action: "list" });
+    expect(
+      await call({
+        action: "update",
+        updates: [
+          { action: "done", id: 2 },
+          { action: "done", id: 1 },
+        ],
+      }),
+    ).toContain("start");
+    expect(await call({ action: "list" })).toBe(before);
+    await call({ action: "start", id: 1 });
+    expect(await call({ action: "done", id: 1 })).toBe("1 done: Build\n2 active: Test");
+  },
+);
+
+it.each([
+  ["Block", "blocked", "Resume"],
+  ["Mark failed", "failed", "Retry"],
+])("lets the user %s with a reason and resume from the menu", async (choice, status, resume) => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Ship"] });
+  let action = choice;
+  const options: string[][] = [];
+  await session.bindExtensions({
+    uiContext: {
+      ...session.extensionRunner.getUIContext(),
+      select: async (title, items) => {
+        if (title === "Tasks") return items[0];
+        options.push(items);
+        return items.find((item) => item === action);
+      },
+      input: async () => "CI",
+    },
+  });
+  await session.prompt("/todo");
+  expect(await call({ action: "list" })).toBe("1 " + status + ": Ship (CI)");
+  action = resume;
+  await session.prompt("/todo");
+  expect(options[1]).not.toContain("Mark done");
+  expect(await call({ action: "list" })).toBe("1 active: Ship");
+});
+
+it("closes the last phase, not the last selected task's phase", async () => {
+  const { call, render } = await widgetSession();
+  await call({ action: "add", phase: "A", tasks: ["A1", "A2"] });
+  await call({ action: "add", phase: "B", tasks: ["B1"] });
+  await call({ action: "done", id: 1 });
+  expect(render(80).slice(1)).toEqual([
+    "├─ A 1/2",
+    "│  ├─ ✓ #1 A1",
+    "│  └─ ● #2 A2",
+    "└─ B 0/1",
+    "   └─ ○ #3 B1",
+  ]);
+});
+
+it("shows issues alongside the active ID on a narrow screen, then an issue summary", async () => {
+  const { call, render } = await widgetSession();
+  await call({
+    action: "add",
+    tasks: ["Lint", "Ship", "Verify 界".repeat(12)],
+  });
+  await call({ action: "fail", id: 1, reason: "Mismatch" });
+  await call({ action: "block", id: 2, reason: "Waiting" });
+  expect(render(40)[0]).toContain("✗1 · !1 · ● #3");
+  expectLinesFitWidth(render(40), 40);
+  await call({ action: "done", id: 3 });
+  expect(render(40)).toEqual(["✗1 · !1 · /todo"]);
+});
+
+it("does not allow a later journal entry to conceal an invalid transition", async () => {
+  const { call, session } = await start();
+  await call({ action: "add", tasks: ["A"] });
+  for (const status of ["pending", "active"]) {
+    session.sessionManager.appendCustomEntry("hl-todo", [{ id: 1, title: "A", status }]);
+  }
+  await session.reload();
+  expect(await call({ action: "list" })).toContain("Invalid todo journal");
+});
+
+it("shows closed tasks by phase on demand without reopening them", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", phase: "A", tasks: ["Build"] });
+  await call({ action: "add", phase: "B", tasks: ["Ship"] });
+  await call({ action: "add", phase: "A", tasks: ["Test"] });
+  await call({ action: "done", id: 1 });
+  await call({ action: "cancel", id: 3 });
+  const select = vi
+    .fn<ExtensionContext["ui"]["select"]>()
+    .mockImplementation(async (_, items) => items[0]);
+  const notify = vi.fn<ExtensionContext["ui"]["notify"]>();
+  await session.bindExtensions({
+    uiContext: { ...session.extensionRunner.getUIContext(), select, notify },
+  });
+  await session.prompt("/todo expand");
+  expect(select.mock.calls[0]?.[1]).toEqual([
+    "1 done: [A] Build",
+    "3 cancelled: [A] Test",
+    "2 active: [B] Ship",
+  ]);
+  expect(notify.mock.calls[0]?.[0]).toContain("1 done: [A] Build");
+  expect(await call({ action: "list" })).toBe("2 active: [B] Ship");
+});
+
+it.each(["done", "cancel"])("rejects a journal that reopens work after %s", async (action) => {
+  const { call, session } = await start();
+  await call({ action: "add", tasks: ["A"] });
+  await call({ action, id: 1 });
+  session.sessionManager.appendCustomEntry("hl-todo", [{ id: 1, title: "A", status: "active" }]);
+  await session.reload();
+  expect(await call({ action: "list" })).toContain("Invalid todo journal");
+});
+
+it("reuses unchanged frames but refreshes on invalidation, resize and task edits", async () => {
+  const { call, frame, invalidate } = await widgetSession();
+  await call({ action: "add", tasks: ["Check", "Report"] });
+  const first = frame(90);
+  expect(frame(90)).toBe(first);
+  invalidate();
+  expect(frame(90)).not.toBe(first);
+  expect(frame(20)).toHaveLength(1);
+  expect(frame(90)).toEqual(first);
+  await call({ action: "done", id: 1 });
+  expect(frame(90)).not.toEqual(first);
+});
+
+it("counts issues beyond the preview and includes them even after many pending tasks", async () => {
+  const { call, render } = await widgetSession();
+  await call({
+    action: "add",
+    phase: "Build",
+    tasks: Array.from({ length: 50 }, (_, i) => "Step " + i),
+  });
+  await call({
+    action: "update",
+    updates: [
+      { action: "fail", id: 45, reason: "Timeout" },
+      { action: "block", id: 46, reason: "Approval" },
+      { action: "block", id: 47, reason: "CI" },
+      { action: "cancel", id: 48 },
+      { action: "done", id: 49 },
+    ],
+  });
+  const rows = render(100);
+  expect(rows[0]).toContain("1/49 done · 1 failed · 2 blocked");
+  expect(rows[1]).toContain("Build 1/49");
+  expect(rows.join(" ")).toContain("✗ #45");
+  expect(rows.join(" ")).toContain("! #46");
+  expect(rows.join(" ")).toContain("✓ #49");
+});
+
+it("keeps the cross-phase successor ahead of completed work at 18 rows", async () => {
+  const { call, render, tui } = await widgetSession();
+  await call({ action: "add", phase: "Build", tasks: ["Compile", "Test"] });
+  await call({ action: "add", phase: "Ship", tasks: ["Publish"] });
+  await call({ action: "done", id: 1 });
+  vi.spyOn(tui.terminal, "rows", "get").mockReturnValue(18);
+  const rows = render(80);
+  expect(rows.join(" ")).toContain("● #2 Test");
+  expect(rows.join(" ")).toContain("○ #3 Publish");
+  expect(rows.length).toBeLessThanOrEqual(5);
+});
+
 it("moves focus without losing the previous phase", async () => {
   const { call } = await start();
   await call({ action: "add", phase: "Build", tasks: ["Bundle"] });
@@ -172,22 +363,99 @@ it("moves focus without losing the previous phase", async () => {
   );
 });
 
-it("previews the next work, fits narrow terminals and disappears when finished", async () => {
+async function widgetSession() {
   const { session, call } = await start();
   initTheme("dark");
   const ui = session.extensionRunner.getUIContext();
-  let render: (width: number) => string[] = () => [];
+  const { tui } = createMenuTui();
+  let render: (width: number) => readonly string[] = () => [];
+  let invalidate: () => void = () => {};
   await session.bindExtensions({
     uiContext: {
       ...ui,
       setWidget(_key, content) {
         if (typeof content === "function") {
-          const widget = content(createMenuTui().tui, ui.theme);
-          render = (width) => widget.render(width).map(stripTerminalSequences);
+          const widget = content(tui, ui.theme);
+          render = (width) => widget.render(width);
+          invalidate = () => widget.invalidate();
         } else render = () => content ?? [];
       },
     },
   });
+  return {
+    call,
+    tui,
+    invalidate: () => invalidate(),
+    frame: (width: number) => render(width),
+    render: (width: number) => render(width).map(stripTerminalSequences),
+  };
+}
+
+it("groups task states under their phases without counting cancellations", async () => {
+  const { call, render } = await widgetSession();
+  await call({
+    action: "add",
+    phase: "Build",
+    tasks: ["Compile", "Test", "Package"],
+  });
+  await call({
+    action: "add",
+    phase: "Release",
+    tasks: ["Ship", "Notify", "Archive"],
+  });
+  await call({
+    action: "update",
+    updates: [
+      { action: "done", id: 1 },
+      { action: "block", id: 4, reason: "Approval" },
+      { action: "fail", id: 5, reason: "Timeout" },
+      { action: "cancel", id: 6 },
+    ],
+  });
+  expect(render(100)).toEqual([
+    "Todo 1/5 done · 1 failed · 1 blocked · /todo",
+    "├─ Build 1/3",
+    "│  ├─ ✓ #1 Compile",
+    "│  ├─ ● #2 Test",
+    "│  └─ ○ #3 Package",
+    "└─ Release 0/2",
+    "   ├─ ! #4 Ship · Approval",
+    "   ├─ ✗ #5 Notify · Timeout",
+    "   └─ ■ #6 Archive",
+  ]);
+});
+
+it("keeps the active task and cross-phase successor visible after a long history and resize", async () => {
+  const { call, render, tui } = await widgetSession();
+  await call({
+    action: "add",
+    phase: "Build",
+    tasks: Array.from({ length: 32 }, (_, i) => "Step " + i),
+  });
+  await call({ action: "add", phase: "Ship", tasks: ["Publish 界"] });
+  await call({
+    action: "update",
+    updates: Array.from({ length: 31 }, (_, i) => ({
+      action: "done",
+      id: i + 1,
+    })),
+  });
+  const height = vi.spyOn(tui.terminal, "rows", "get").mockReturnValue(20);
+  const rows = render(80);
+  expect(rows.length).toBeLessThanOrEqual(5);
+  expect(rows.join(" ")).toContain("● #32 Step 31");
+  expect(rows.join(" ")).toContain("○ #33 Publish 界");
+  expect(rows[0]).toContain("+31");
+  height.mockReturnValue(16);
+  expect(render(80)).toHaveLength(1);
+  expect(render(80)[0]).toContain("● #32");
+  height.mockReturnValue(40);
+  expect(render(80).join(" ")).toContain("✓ #31 Step 30");
+  expectLinesFitWidth(render(14), 14);
+});
+
+it("previews the next work, fits narrow terminals and disappears when finished", async () => {
+  const { call, render } = await widgetSession();
   await call({ action: "add", tasks: ["Read docs", "Verify migrations"] });
   await call({ action: "done", id: 1 });
   expect(render(80).join(" ")).toContain("1/2");
@@ -232,6 +500,10 @@ it("does not reopen completed work on a stale start request", async () => {
 });
 
 it.each([
+  ["failed without reason", [{ id: 1, title: "Original", status: "failed" }]],
+  ["blocked without reason", [{ id: 1, title: "Original", status: "blocked" }]],
+  ["stale reason", [{ id: 1, title: "Original", status: "active", reason: "Old" }]],
+  ["pending without focus", [{ id: 1, title: "Original", status: "pending" }]],
   ["conflicting focus", [{ id: 2, title: "Second", status: "active" }]],
   [
     "duplicate ids",
@@ -866,6 +1138,32 @@ it("does not nudge when only blocked tasks remain", async () => {
   await agent.call({ action: "block", id: 1, reason: "Waiting for feedback" });
   await work(agent, [writes(12)]);
   expect(agent.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("keeps the preview and grouped advances in sync across phases and blockers", async () => {
+  const { call } = await start();
+  await call({ action: "add", phase: "Release", tasks: ["Ship", "Notify"] });
+  await call({
+    action: "add",
+    phase: "Build",
+    tasks: ["Compile", "Lint", "Test"],
+  });
+  await call({ action: "block", id: 4, reason: "Waiting" });
+  await call({ action: "start", id: 3 });
+  expect(await call({ action: "list" })).toBe(
+    "3 active: [Build] Compile\n5 pending: [Build] Test\n1 pending: [Release] Ship\n2 pending: [Release] Notify\n4 blocked: [Build] Lint (Waiting)",
+  );
+  await call({
+    action: "update",
+    updates: [
+      { action: "done", id: 3 },
+      { action: "done", id: 5 },
+      { action: "cancel", id: 1 },
+    ],
+  });
+  expect(await call({ action: "list" })).toBe(
+    "2 active: [Release] Notify\n4 blocked: [Build] Lint (Waiting)",
+  );
 });
 
 it("lists the actual successor before earlier tasks from another phase", async () => {
