@@ -159,7 +159,7 @@ export class CollapsedPreview implements Component {
   }
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   const seconds = ms / 1000;
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
   const totalSeconds = Math.floor(seconds);

@@ -1,0 +1,269 @@
+import {
+  createBashToolDefinition,
+  defineTool,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type BashOperations,
+} from "@earendil-works/pi-coding-agent";
+import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
+import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
+import { registerSteering, subscribeSteering, hasSteering } from "pi-hl-utils/steering";
+import { Type, type Static } from "typebox";
+
+import {
+  supervisor,
+  clean,
+  status,
+  tail,
+  foreground,
+  owned,
+  stop,
+  type Options,
+} from "../src/job.js";
+import { key as namespace, monitor } from "../src/monitor.js";
+const defaults = { afterSeconds: 30, maxJobs: 16 };
+const config = defineLayeredSettings({
+  namespace,
+  label: "Background",
+  defaults,
+  schema: Type.Object(
+    {
+      maxJobs: Type.Optional(Type.Integer({ minimum: 1, maximum: 64 })),
+      afterSeconds: Type.Optional(Type.Number({ minimum: 0.01, maximum: 86400 })),
+    },
+    { additionalProperties: false },
+  ),
+});
+
+const jobSchema = Type.Object({
+  id: Type.Integer(),
+  log_path: Type.String(),
+  reason: Type.Union([
+    Type.Literal("requested"),
+    Type.Literal("threshold"),
+    Type.Literal("shortcut"),
+    Type.Literal("steer"),
+  ]),
+});
+type Job = Static<typeof jobSchema>;
+class Promoted extends Error {
+  constructor(
+    readonly job: Job,
+    readonly output: string,
+  ) {
+    super(
+      `Background #${job.id} running (${job.reason}). Do not poll. Continue independent work. Use background for output or to stop this job.`,
+    );
+  }
+}
+function shellOptions(commandPrefix: string | undefined, shellPath: string | undefined) {
+  return {
+    ...(commandPrefix ? { commandPrefix } : {}),
+    ...(shellPath ? { shellPath } : {}),
+  };
+}
+function message(text: string) {
+  return { content: [{ type: "text" as const, text }], details: undefined };
+}
+export default function background(pi: ExtensionAPI) {
+  registerSteering(pi);
+  const worker = supervisor();
+  const jobs: (string | undefined)[] = [];
+  let observer: ReturnType<typeof monitor> | undefined;
+  pi.on("before_agent_start", (event) => {
+    if (event.messageType === "user") observer?.newPrompt();
+  });
+  pi.on("session_shutdown", () => {
+    worker.dispose();
+    observer?.dispose();
+    observer = undefined;
+  });
+  const pending = new Map<string, () => void>();
+  async function wait(
+    id: string,
+    session: string,
+    dir: string,
+    opts: Options,
+    requested: boolean,
+    after: number,
+  ) {
+    const move = Promise.withResolvers<void>();
+    let reason: Job["reason"] = requested ? "requested" : "threshold";
+    function promote(cause: Job["reason"]) {
+      reason = cause;
+      move.resolve();
+    }
+    pending.set(id, () => promote("shortcut"));
+    const unsubscribe = subscribeSteering(session, () => promote("steer"));
+    if (hasSteering(session)) promote("steer");
+    // Let immediate shell failures return as ordinary tool results.
+    const timer = setTimeout(move.resolve, requested ? 150 : after * 1000);
+    try {
+      const code = await foreground(dir, opts, move.promise);
+      return code ?? reason;
+    } finally {
+      unsubscribe();
+      clearTimeout(timer);
+      pending.delete(id);
+    }
+  }
+  const nested = new Set<string>();
+  pi.on("tool_call", (event) => {
+    if (event.toolName === "bash" && event.parentToolCallId) nested.add(event.toolCallId);
+  });
+  pi.on("tool_result", (event) => {
+    nested.delete(event.toolCallId);
+  });
+  pi.registerShortcut("alt+g", {
+    description: "Move foreground Bash to the background",
+    handler: () => {
+      pending.values().next().value?.();
+    },
+  });
+  function restore(ctx: ExtensionContext, session: string) {
+    jobs.length = 0;
+    const observer = monitor(pi, ctx);
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (
+        entry.type === "custom" &&
+        entry.customType === namespace &&
+        typeof entry.data === "string"
+      ) {
+        const dir = owned(entry.data, session) ? entry.data : undefined;
+        jobs.push(dir);
+        if (dir) observer.track(dir, jobs.length, true);
+      }
+    }
+    return observer;
+  }
+  pi.on("session_start", (_event, ctx) => {
+    const session = ctx.sessionManager.getSessionId();
+    const current = restore(ctx, session);
+    observer = current;
+    const bash = pi.getAllTools().find((tool) => tool.name === "bash");
+    if (!bash?.sourceInfo.path.startsWith("builtin:")) return;
+    if (process.platform === "win32" || process.versions.bun) return;
+    const native = createBashToolDefinition(ctx.cwd);
+    if (!native.outputSchema)
+      throw new Error("Background requires Pi's structured Bash output schema.");
+    const wrapper = defineTool({
+      ...native,
+      outputSchema: Type.Union([
+        native.outputSchema,
+        Type.Object({ background: jobSchema, output: Type.String() }),
+      ]),
+      parameters: Type.Object({
+        ...native.parameters.properties,
+        background: Type.Optional(
+          Type.Boolean({
+            description:
+              "Start a long command in the background after a brief startup check. Use background to inspect the job.",
+          }),
+        ),
+      }),
+      async execute(id, args, signal, update, context) {
+        const settings = pi.getSettings();
+        const { shellPath, shellCommandPrefix } = settings;
+        const raw = namespace in settings ? settings[namespace] : {};
+        const { afterSeconds: after, maxJobs } = {
+          ...defaults,
+          ...config.parseOptions(raw, "global"),
+        };
+        const direct = !nested.has(id);
+        const full = direct && current.size() + pending.size >= maxJobs;
+        if (full && args.background)
+          throw new Error("Background job limit reached. Wait for a job to finish or stop one.");
+        const operations: BashOperations = {
+          async exec(command, cwd, opts) {
+            const dir = await worker.start(session, command, cwd, opts, shellPath);
+            const result = await wait(id, session, dir, opts, args.background === true, after);
+            if (typeof result === "number") return { exitCode: result };
+            pi.appendEntry(namespace, dir);
+            const job = {
+              id: jobs.push(dir),
+              reason: result,
+              log_path: dir + "/output",
+            };
+            current.track(dir, job.id);
+            throw new Promoted(job, tail(dir));
+          },
+        };
+        const tool = createBashToolDefinition(context.cwd, {
+          ...shellOptions(shellCommandPrefix, shellPath),
+          ...(direct && !full ? { operations } : {}),
+        });
+        try {
+          return await tool.execute(id, args, signal, update, context);
+        } catch (error) {
+          if (error instanceof Promoted)
+            return {
+              ...message([error.message, error.output].filter(Boolean).join("\n")),
+              structuredContent: {
+                background: error.job,
+                output: error.output,
+              },
+            };
+          throw error;
+        }
+      },
+    });
+    pi.registerTool(acceptNullForOptionalArguments(wrapper));
+  });
+  function list() {
+    return jobs.map((path, i) => "#" + (i + 1) + " " + (path ? status(path) : "unavailable"));
+  }
+  function details(dir: string, id?: number) {
+    const result = status(dir);
+    const output = tail(dir);
+    if (id && result !== "running") observer?.seen(dir, id);
+    return result + " " + dir + "/output\n" + output;
+  }
+  function remove(dir: string, index: number, ctx: ExtensionContext) {
+    if (!owned(dir, ctx.sessionManager.getSessionId()) || status(dir) === "running") return;
+    observer?.seen(dir, index + 1);
+    clean(dir);
+    jobs[index] = undefined;
+  }
+  pi.registerCommand("bg", {
+    description: "View background output or stop a running job",
+    async handler(_args, ctx) {
+      const rows = list();
+      if (!rows.length) {
+        ctx.ui.notify("No background jobs");
+        return;
+      }
+      const selected = await ctx.ui.select("Background", rows);
+      if (!selected) return;
+      const index = rows.indexOf(selected);
+      const dir = jobs[index];
+      if (!dir) return;
+      const action = await ctx.ui.select(selected, [
+        "Show output",
+        status(dir) === "running" ? "Stop" : "Remove",
+      ]);
+      if (action === "Show output") ctx.ui.notify(details(dir));
+      if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
+      if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
+        remove(dir, index, ctx);
+      }
+    },
+  });
+  const tool = defineTool({
+    name: "background",
+    label: "Background",
+    description: "List jobs, get the output for an id, or stop that job with stop:true.",
+    parameters: Type.Object({
+      id: Type.Optional(Type.Integer({ minimum: 1 })),
+      stop: Type.Optional(Type.Boolean()),
+    }),
+    execute(_id, { id, stop: cancel }) {
+      const dir = id ? jobs[id - 1] : undefined;
+      if (!dir && (id || cancel))
+        throw new Error("Unknown background job. List jobs before selecting an id.");
+      if (dir && cancel) stop(dir);
+      const text = dir ? details(dir, id) : list().join("\n") || "No background jobs";
+      return Promise.resolve(message(text));
+    },
+  });
+  pi.registerTool(acceptNullForOptionalArguments(tool));
+}
