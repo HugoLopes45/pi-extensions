@@ -6,14 +6,15 @@ Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintai
 
 ## Extensions
 
-| Extension                                            | What it does                                                       | Install                                                 |
-| ---------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------- |
-| [pi-context-kit](packages/pi-context-kit#readme)     | Keeps long sessions clear by putting old, unneeded context aside.  | `pi install npm:pi-context-kit`                         |
-| [pi-claude-pro](packages/pi-claude-pro#readme)       | Lets Pi use a Claude Pro, Max or Ultra plan instead of an API key. | `pi install npm:pi-claude-pro`                          |
-| [pi-onlooker](packages/pi-onlooker#readme)           | A second model checks the agent's work while it runs.              | `pi install npm:pi-onlooker`                            |
-| [pi-hl-lsp](packages/pi-hl-lsp#readme)               | Navigate code and apply edits from configured language servers.    | `pi install npm:pi-hl-lsp`                              |
-| [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`                              |
-| [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background` (after first release) |
+| Extension                                            | What it does                                                       | Install                                                     |
+| ---------------------------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------- |
+| [pi-context-kit](packages/pi-context-kit#readme)     | Keeps long sessions clear by putting old, unneeded context aside.  | `pi install npm:pi-context-kit`                             |
+| [pi-claude-pro](packages/pi-claude-pro#readme)       | Lets Pi use a Claude Pro, Max or Ultra plan instead of an API key. | `pi install npm:pi-claude-pro`                              |
+| [pi-onlooker](packages/pi-onlooker#readme)           | A second model checks the agent's work while it runs.              | `pi install npm:pi-onlooker`                                |
+| [pi-hl-lsp](packages/pi-hl-lsp#readme)               | Navigate code and apply edits from configured language servers.    | `pi install npm:pi-hl-lsp`                                  |
+| [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`                                  |
+| [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background` (after first release)     |
+| [@hugolopes45/pi-todo](packages/pi-todo#readme)      | Tracks unfinished work on the current session branch.              | `pi install npm:@hugolopes45/pi-todo` (after first release) |
 
 Read an extension's README before you install it. It lists what the extension needs and its limits.
 
