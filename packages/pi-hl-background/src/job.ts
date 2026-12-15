@@ -35,13 +35,24 @@ export function backend() {
 // The supervisor owns the timeout even when Pi exits. Never interpolate user input in its script.
 const supervisor = `
 dir=$1
-trap 'kill -TERM "$child"; wait "$child"; finish stopped' INT HUP TERM
+# Give the command its own group even before timeout sets one up.
+set -m
+stop() {
+  trap '' INT HUP TERM
+  if kill -TERM -- "-$child" 2>/dev/null; then
+    sleep 0.25
+    kill -KILL -- "-$child" 2>/dev/null
+  fi
+  wait "$child"
+  finish stopped
+}
 finish() {
   printf '%s' "$1" > "$dir/pending" && mv "$dir/pending" "$dir/result"
   exit
 }
 "$5" -k 2 "$2" "$3" -c "$4" </dev/null > "$dir/output" 2>&1 &
 child=$!
+trap stop INT HUP TERM
 wait "$child"
 finish "$?"
 `;
@@ -85,7 +96,7 @@ export function start(
         "-d",
         "-c",
         cwd,
-        "/bin/sh",
+        "/bin/bash",
         "-c",
         supervisor,
         "bg",
@@ -105,8 +116,14 @@ export function start(
 }
 
 export function stop(dir: string) {
-  if (status(dir) === "running")
-    execFileSync("tmux", ["-S", join(dir, "socket"), "send-keys", "C-c"]);
+  if (status(dir) !== "running") return;
+  try {
+    execFileSync("tmux", ["-S", join(dir, "socket"), "send-keys", "C-c"], {
+      stdio: "pipe",
+    });
+  } catch (error) {
+    if (status(dir) === "running") throw error;
+  }
 }
 
 export function observe(dir: string, changed: () => void, failed: (error: Error) => void) {

@@ -197,6 +197,19 @@ it("recovers a running job on reload", async () => {
   await expect.poll(() => call("background", { id: 1 }), { timeout: 2500 }).toContain("resumed");
 });
 
+it("stops the entire job even when it ignores TERM", async () => {
+  const { call } = await start();
+  await call("bash", {
+    command: "trap '' TERM; echo active; sleep 6; echo unexpected",
+    background: true,
+  });
+  await call("background", { id: 1, stop: true });
+  await expect.poll(() => call("background", { id: 1 }), { timeout: 1500 }).toContain("stopped");
+});
+it("preserves shell quotes and multiline scripts", async () => {
+  const { call } = await start();
+  expect(await call("bash", { command: "x='a ; b'\nprintf '%s' \"$x\"" })).toBe("a ; b");
+});
 it("stops a selected job and rejects unknown ids", async () => {
   const { call } = await start();
   await call("bash", { command: "sleep 3; echo unwanted", background: true });
