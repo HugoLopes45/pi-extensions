@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, open, readFile, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   fauxProvider,
@@ -32,6 +32,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { directory } from "./fixtures.js";
 
 interface SessionOptions {
+  native?: boolean;
   allowProjectExecution?: boolean;
   formatOnWrite?: boolean;
   timeoutMs?: number;
@@ -119,14 +120,14 @@ async function session(enabled: boolean, mode = "normal", options: SessionOption
         noContextFiles: true,
         additionalExtensionPaths: [
           fileURLToPath(new URL("../dist/index.js", import.meta.url)),
-          fileURLToPath(new URL("./edit-tool.ts", import.meta.url)),
+          ...(options.native ? [] : [fileURLToPath(new URL("./edit-tool.ts", import.meta.url))]),
         ],
         // Undefined keeps Pi's default prompt, which lists tools that have a promptSnippet.
         systemPromptOverride: () => undefined,
       });
       await resourceLoader.reload();
       expect(resourceLoader.getExtensions().errors).toEqual([]);
-      expect(resourceLoader.getExtensions().extensions).toHaveLength(2);
+      expect(resourceLoader.getExtensions().extensions).toHaveLength(options.native ? 1 : 2);
       const result = await createAgentSession({
         cwd,
         agentDir,
@@ -137,7 +138,7 @@ async function session(enabled: boolean, mode = "normal", options: SessionOption
         resourceLoader,
         model: faux.getModel(),
         thinkingLevel: "off",
-        noTools: "builtin",
+        ...(options.native ? {} : { noTools: "builtin" as const }),
       });
       result.session.agent.streamFunction = (model, context, options) => {
         requests.push(
@@ -1945,6 +1946,66 @@ it("leaves an edit unformatted unless formatOnWrite is set", async () => {
   });
   expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe("  const value = 2;\n");
   expect(await readFile(state.spawnLog, "utf8")).not.toContain("format");
+});
+
+it.each([
+  ["@index.ts", "index.ts"],
+  ["index\u202fname.ts", "index name.ts"],
+])("formats only the path Pi writes for %s", async (path, target) => {
+  const state = await session(true, "format", {
+    native: true,
+    formatOnWrite: true,
+  });
+  await writeFile(join(state.cwd, path), "  const untouched = 0;\n");
+  const result = await tool(state, "write", {
+    path,
+    content: "  const value = 2;\n",
+  });
+  expect(await readFile(join(state.cwd, path), "utf8")).toBe("  const untouched = 0;\n");
+  expect(await readFile(join(state.cwd, target), "utf8")).toBe("const value = 2;\n");
+  expect(result).toMatchObject({ isError: false });
+});
+
+it("resolves parent segments before following a linked session cwd", async () => {
+  const state = await session(true, "format", {
+    native: true,
+    formatOnWrite: true,
+    linkedCwd: true,
+  });
+  const path = join("..", basename(await realpath(state.cwd)), "index.ts");
+  await writeFile(join(state.cwd, "index.ts"), "  const untouched = 0;\n");
+  const result = await tool(state, "write", {
+    path,
+    content: "  const value = 2;\n",
+  });
+  expect(result).toMatchObject({ isError: false });
+  expect(await readFile(join(state.cwd, path), "utf8")).toBe("  const value = 2;\n");
+  expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe("  const untouched = 0;\n");
+});
+
+it("checks file URLs using Pi's target path", async () => {
+  const state = await session(true, "format", {
+    native: true,
+    formatOnWrite: true,
+  });
+  const target = join(state.cwd, "with space.ts");
+  const result = await tool(state, "write", {
+    path: pathToFileURL(target).href,
+    content: "  const value = 2;\n",
+  });
+  expect(result).toMatchObject({ isError: false });
+  expect(await readFile(target, "utf8")).toBe("const value = 2;\n");
+});
+
+it("keeps literal paths from replacement write tools", async () => {
+  const state = await session(true, "format", { formatOnWrite: true });
+  await writeFile(join(state.cwd, "index.ts"), "  const untouched = 0;\n");
+  await tool(state, "write", {
+    path: "@index.ts",
+    text: "  const value = 2;\n",
+  });
+  expect(await readFile(join(state.cwd, "index.ts"), "utf8")).toBe("  const untouched = 0;\n");
+  expect(await readFile(join(state.cwd, "@index.ts"), "utf8")).toBe("const value = 2;\n");
 });
 
 it("formats an edited file and appends the formatted line", async () => {
