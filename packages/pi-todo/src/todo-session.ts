@@ -2,7 +2,8 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 
 const titleSchema = Type.String({
-  pattern: "^(?=.*\\S)[^\\p{Cc}\\p{Zl}\\p{Zp}]+$",
+  // Codex disallows look-ahead. Match leading spaces, then require a nonblank character.
+  pattern: "^[\\p{Zs}\\uFEFF]*[^\\p{Cc}\\p{Z}\\uFEFF][^\\p{Cc}\\p{Zl}\\p{Zp}]*$",
   maxLength: 160,
 });
 export const invalidTitle = "Provide a single-line title (1-160 characters).";
@@ -16,7 +17,7 @@ const changes = Type.Array(
     id: Type.Integer({ minimum: 1 }),
     title: titleSchema,
     phase: Type.Optional(titleSchema),
-    status: Type.Enum(["pending", "active", "blocked", "done", "cancelled"]),
+    status: Type.Enum(["pending", "active", "blocked", "failed", "done", "cancelled"]),
     reason: Type.Optional(titleSchema),
   }),
 );
@@ -36,16 +37,19 @@ const editFields = {
 const editSchema = Type.Object(
   {
     ...editFields,
-    action: Type.Enum(["start", "block", "done", "rename", "cancel"], {
+    action: Type.Enum(["start", "block", "fail", "done", "rename", "cancel"], {
       type: "string",
     }),
   },
   { additionalProperties: false },
 );
 export const parameters = Type.Object({
-  action: Type.Enum(["add", "list", "start", "block", "done", "rename", "cancel", "update"], {
-    type: "string",
-  }),
+  action: Type.Enum(
+    ["add", "list", "start", "block", "fail", "done", "rename", "cancel", "update"],
+    {
+      type: "string",
+    },
+  ),
   phase: Type.Optional(titleSchema),
   reason: editFields.reason,
   updates: Type.Optional(Type.Array(editSchema, batchLimits)),
@@ -57,20 +61,35 @@ export const parameters = Type.Object({
 });
 export type Args = Type.Static<typeof parameters>;
 
-export function replay(tasks: Map<number, Task>, data: unknown) {
-  if (!Value.Check(changes, data)) return false;
-  const ids = new Set<number>();
-  for (const task of data) {
-    if (task.id > tasks.size + 1 || ids.has(task.id)) return false;
-    ids.add(task.id);
-    tasks.set(task.id, task);
-  }
-  return true;
+export function replay(tasks: Map<number, Task>) {
+  tasks.clear();
+  let active = 0;
+  let pending = 0;
+  return (data: unknown) => {
+    if (!Value.Check(changes, data)) return false;
+    const ids = new Set<number>();
+    for (const task of data) {
+      const prior = tasks.get(task.id);
+      if (task.id > tasks.size + 1 || ids.has(task.id) || !validChange(prior, task)) return false;
+      const previous = prior?.status;
+      active += Number(task.status === "active") - Number(previous === "active");
+      pending += Number(task.status === "pending") - Number(previous === "pending");
+      ids.add(task.id);
+      tasks.set(task.id, task);
+    }
+    return active === 1 || (active === 0 && pending === 0);
+  };
+}
+
+function validChange(prior: Task | undefined, task: Task) {
+  if (prior && !isOpen(prior)) return false;
+  const needsReason = task.status === "blocked" || task.status === "failed";
+  return needsReason === (task.reason !== undefined);
 }
 
 function batch(tasks: ReadonlyMap<number, Task>, { tasks: titles, phase }: Args): Task[] {
   if (!titles?.length) throw new Error("Provide tasks to add.");
-  const start = ![...tasks.values()].some((task) => task.status === "active");
+  const start = !activeTask(tasks);
   return titles.map((title, i) => ({
     id: tasks.size + i + 1,
     title,
@@ -79,18 +98,40 @@ function batch(tasks: ReadonlyMap<number, Task>, { tasks: titles, phase }: Args)
   }));
 }
 
+export function actionable(task: Task) {
+  return task.status === "active" || task.status === "pending";
+}
+
 export function isOpen(task: Task) {
   return task.status !== "done" && task.status !== "cancelled";
 }
 
+function activeTask(tasks: ReadonlyMap<number, Task>) {
+  for (const task of tasks.values()) {
+    if (task.status === "active") return task;
+  }
+}
+
+function nextPending(tasks: ReadonlyMap<number, Task>, active: Task) {
+  let first: Task | undefined;
+  for (const task of tasks.values()) {
+    if (task.status !== "pending") continue;
+    if (task.phase === active.phase) return task;
+    first ??= task;
+  }
+  return first;
+}
+
 export function openTasks(tasks: ReadonlyMap<number, Task>) {
-  const open = [...tasks.values()].filter(isOpen);
-  const active = open.find((t) => t.status === "active");
-  if (!active) return open;
-  const pending = open.filter((task) => task.status === "pending");
-  const next = pending.find((task) => task.phase === active.phase) ?? pending[0];
-  const rest = open.filter((task) => task !== active && task !== next);
-  return next ? [active, next, ...rest] : [active, ...rest];
+  const active = activeTask(tasks);
+  const next = active && nextPending(tasks, active);
+  const open: Task[] = [];
+  if (active) open.push(active);
+  if (next) open.push(next);
+  for (const task of tasks.values()) {
+    if (task !== active && task !== next && isOpen(task)) open.push(task);
+  }
+  return open;
 }
 
 const fields: Record<Args["action"], string[]> = {
@@ -102,6 +143,7 @@ const fields: Record<Args["action"], string[]> = {
   cancel: ["id"],
   rename: ["id", "title"],
   block: ["id", "reason"],
+  fail: ["id", "reason"],
 };
 
 function validateFields(args: Args) {
@@ -121,7 +163,10 @@ export function update(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
 
 function editBatch(tasks: ReadonlyMap<number, Task>, { updates }: Args) {
   if (!updates?.length) throw new Error("Provide updates.");
-  const draft = new Map(tasks);
+  const draft = new Map<number, Task>();
+  for (const task of tasks.values()) {
+    if (isOpen(task)) draft.set(task.id, task);
+  }
   const seen = new Set<number>();
   const changed = new Map<number, Task>();
   for (const change of updates) {
@@ -139,6 +184,8 @@ function editBatch(tasks: ReadonlyMap<number, Task>, { updates }: Args) {
 function edit(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
   const task = args.id && tasks.get(args.id);
   if (!task || !isOpen(task)) throw new Error("Choose an open task id from todo list.");
+  if (args.action === "done" && !actionable(task))
+    throw new Error("Use start to resume a blocked or failed task before marking it done.");
   if (args.action === "rename") {
     if (!validTitle(args.title)) throw new Error(invalidTitle);
     return [{ ...task, title: args.title }];
@@ -151,23 +198,28 @@ function transition(tasks: ReadonlyMap<number, Task>, task: Task, args: Args) {
   if (args.action === "start") return focusTask(tasks, item);
   const result = [finish(item, args)];
   if (task.status === "active") {
-    const next = openTasks(tasks)[1];
-    if (next?.status === "pending") result.push({ ...next, status: "active" });
+    const next = nextPending(tasks, task);
+    if (next) result.push({ ...next, status: "active" });
   }
   return result;
 }
 
 function finish(item: Task, args: Args): Task {
-  if (args.action === "block") {
-    if (!args.reason) throw new Error("Provide a reason for blocking the task.");
-    return { ...item, status: "blocked", reason: args.reason };
+  if (args.action === "block" || args.action === "fail") {
+    if (!validTitle(args.reason))
+      throw new Error("Provide a single-line reason (1-160 characters).");
+    return {
+      ...item,
+      status: args.action === "block" ? "blocked" : "failed",
+      reason: args.reason,
+    };
   }
   return { ...item, status: args.action === "cancel" ? "cancelled" : "done" };
 }
 
 function focusTask(tasks: ReadonlyMap<number, Task>, task: Task): Task[] {
-  const active = [...tasks.values()].find((t) => t.status === "active" && t.id !== task.id);
+  const active = activeTask(tasks);
   const result: Task[] = [{ ...task, status: "active" }];
-  if (active) result.push({ ...active, status: "pending" });
+  if (active && active.id !== task.id) result.push({ ...active, status: "pending" });
   return result;
 }

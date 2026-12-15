@@ -17,8 +17,8 @@ Ask Pi for the work itself. The model can start a plan without a command. If it 
 ## Why pi-todo
 
 - Add a batch with an optional phase. Update one task without rewriting the plan.
-- See the active task and up to two other open tasks above the editor. Small terminals show one line.
-- See why a task is blocked. The preview disappears when no work remains.
+- See tasks grouped by phase above the editor. The preview prioritizes the current task and its successor. Small terminals show one line.
+- Distinguish a failed attempt from a blocked task. The preview disappears when no work remains.
 
 ## Quick start
 
@@ -30,11 +30,12 @@ Use Node.js 22.19 or later and Pi 1.9.0 or later.
 
 ## Commands
 
-| Command         | Result                                                       |
-| --------------- | ------------------------------------------------------------ |
-| `/todo`         | Select an open task to start, complete, rename or cancel it. |
-| `/todo start 2` | Focus task 2. The previous active task becomes pending.      |
-| `/todo done 2`  | Mark task 2 complete. Completed tasks stay closed.           |
+| Command         | Result                                                  |
+| --------------- | ------------------------------------------------------- |
+| `/todo`         | Select an open task to change its status or rename it.  |
+| `/todo expand`  | Inspect all tasks by phase, including closed tasks.     |
+| `/todo start 2` | Focus task 2. The previous active task becomes pending. |
+| `/todo done 2`  | Mark task 2 complete. Completed tasks stay closed.      |
 
 ## How it works
 
@@ -42,9 +43,20 @@ Pi gives the model one tool, `todo`, and suggests using it for requested checkli
 
 If a request starts without open tasks, Pi can send one hidden reminder per branch. It waits for three rounds with at least one successful tool call each. Parallel calls count as one round. Using `todo` suppresses the reminder for that request. The reminder does not start a turn or force a plan.
 
-After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. Shell and `eval` calls do not count. Reading the list restarts the interval. A task change or a new user request resets the two-reminder limit. Blocked tasks alone do not trigger reminders.
+After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. Shell and `eval` calls do not count. Reading the list restarts the interval. A task change or a new user request resets the two-reminder limit. Blocked and failed tasks do not trigger reminders.
 
-The first task starts automatically. Completing, blocking or cancelling it moves focus to the next pending task in the same phase, then to the earliest pending task elsewhere. Starting a blocked task removes the reason. Cancelled tasks do not count as completed.
+The first task starts automatically. Completing, blocking, failing or cancelling the active task starts the next pending task in its phase, then the earliest pending task elsewhere.
+
+| State       | Meaning                                                                                 |
+| ----------- | --------------------------------------------------------------------------------------- |
+| ○ Pending   | Waiting its turn.                                                                       |
+| ● Active    | The single task in progress.                                                            |
+| ! Blocked   | Waiting for a prerequisite. Use `block` with a reason.                                  |
+| ✗ Failed    | An attempt failed. Use `fail` with a reason. Tool errors alone never change task state. |
+| ✓ Done      | Verified and closed.                                                                    |
+| ■ Cancelled | Closed and excluded from progress totals.                                               |
+
+Use **Resume** or **Retry** in `/todo`, or `/todo start <id>`, before completing a blocked or failed task. This clears its reason. Both closed states are final. Older versions without the failed state cannot replay a branch containing a failed task.
 
 Pi records only changed tasks in the session journal. Reloading or navigating the session tree replays the selected branch. Manual changes and open tasks after compaction reach the model without starting a new turn.
 
