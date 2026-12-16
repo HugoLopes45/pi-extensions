@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Minor Changes
+
+- Start a new objective with `init` without deleting earlier branches. Pass an empty task list to clear the current objective.
+
+### Patch Changes
+
+- Mark task status after compaction as a snapshot and report when no tasks remain open, so a stale summary does not direct the model to resume closed work.
+- Allow Fable to load the Todo tool without changing which titles, phases and reasons are valid.
+
 ## 0.2.0
 
 ### Minor Changes

@@ -2,6 +2,16 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 1.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Show identical recall results on the same search page once, keeping each entry ID available for reading.
+
 ## 0.4.7
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "pi-hl-dap",
-  "version": "0.1.2",
+  "version": "1.0.0",
   "description": "Configured Debug Adapter Protocol sessions for Pi.",
   "keywords": [
     "dap",

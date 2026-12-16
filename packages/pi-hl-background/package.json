@@ -1,6 +1,6 @@
 {
   "name": "pi-hl-background",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Run long Bash commands in the background and report their results in Pi.",
   "keywords": [
     "background",

@@ -1,5 +1,15 @@
 # pi-hl-lsp
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Drop diagnostics withdrawn by a replacement publication while waiting for a pull result to settle. Keep findings from the pull itself.
+
 ## 1.0.0
 
 ### Major Changes
