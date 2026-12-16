@@ -55,14 +55,14 @@ The first task starts automatically. Completing, blocking, failing or cancelling
 | ● Active    | The single task in progress.                                                            |
 | ! Blocked   | Waiting for a prerequisite. Use `block` with a reason.                                  |
 | ✗ Failed    | An attempt failed. Use `fail` with a reason. Tool errors alone never change task state. |
-| ✓ Done      | Verified and closed.                                                                    |
+| ✓ Done      | Marked complete and closed.                                                             |
 | ■ Cancelled | Closed and excluded from progress totals.                                               |
 
 Use **Resume** or **Retry** in `/todo`, or `/todo start <id>`, before completing a blocked or failed task. This clears its reason. Both closed states are final. Older versions without the failed state cannot replay a branch containing a failed task.
 
 Pi records only changed tasks in the session journal. Reloading or navigating the session tree replays the selected branch. Manual changes and open tasks after compaction reach the model without starting a new turn.
 
-The open list shows the active task first, then the task that will start next, even across phases. Progress reminders show up to two actionable tasks with IDs. After compaction, Pi sends the first two open tasks, the remaining count and a reminder to run `todo list` from the beginning if needed. Each `list` page uses at most 2,048 UTF-16 code units. Set `history: true` to include closed tasks.
+The open list shows the active task first, then the task that will start next, even across phases. Progress reminders show up to two actionable tasks with IDs. After compaction, Todo records a snapshot of the first two open tasks and the remaining count, or reports that none remain. Later updates take precedence. A closed plan is not proof of delivery. Run `todo list` for the current plan. Each `list` page uses at most 2,048 UTF-16 code units. Set `history: true` to include closed tasks.
 
 ## Grouped updates and codemode
 
