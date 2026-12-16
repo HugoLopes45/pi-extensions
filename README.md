@@ -15,6 +15,7 @@ Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintai
 | [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`                                  |
 | [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background` (after first release)     |
 | [@hugolopes45/pi-todo](packages/pi-todo#readme)      | Tracks unfinished work on the current session branch.              | `pi install npm:@hugolopes45/pi-todo` (after first release) |
+| [@hugolopes45/pi-goal](packages/pi-goal#readme)      | Keeps Pi working until each deliverable has reported evidence.     | `pi install npm:@hugolopes45/pi-goal` (after first release) |
 
 Read an extension's README before you install it. It lists what the extension needs and its limits.
 
