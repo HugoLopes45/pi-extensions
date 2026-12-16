@@ -16,6 +16,8 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 - See elapsed time, progress and an estimated time remaining when the output provides enough percentage samples.
 - Resume the same saved Pi session to recover jobs and receive notices for commands that finished while Pi was closed.
 
+Give a Bash job a short, non-sensitive `label` to identify it in the widget and `/bg`. Job numbers span the session, including its branches. An unavailable job keeps its number.
+
 ## Quick start
 
 Use Node.js 22.19 or later and the Node.js distribution of Pi 1.10.0 on macOS or Linux. No tmux or external timeout utility is required.

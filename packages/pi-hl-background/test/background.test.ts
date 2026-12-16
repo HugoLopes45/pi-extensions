@@ -120,9 +120,12 @@ async function start(
     },
   });
   async function call(name: string, args: Parameters<typeof fauxToolCall>[1]) {
-    faux.setResponses([fauxAssistantMessage(fauxToolCall(name, args)), fauxAssistantMessage("ok")]);
+    const tool = fauxToolCall(name, args);
+    faux.setResponses([fauxAssistantMessage(tool), fauxAssistantMessage("ok")]);
     await session.prompt("Run command");
-    const result = session.messages.at(-2);
+    const result = session.messages.findLast(
+      (message) => message.role === "toolResult" && message.toolCallId === tool.id,
+    );
     if (result?.role !== "toolResult") throw new Error("Missing tool result");
     return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
   }
@@ -346,6 +349,75 @@ it("wakes idle Pi once with the actual result", async () => {
   expect(JSON.stringify(notices)).toContain("exit 0");
 });
 
+it("never assigns a missing job's id to its neighbour after reload or branch navigation", async () => {
+  const { session, call } = await start();
+  const root = session.sessionManager.appendCustomEntry("pi-hl-background", {
+    dir: "/tmp/not-owned",
+    label: "Missing",
+  });
+  await session.reload();
+  const second = await call("bash", {
+    command: "sleep 0.6; echo second",
+    background: true,
+    label: "Checks",
+  });
+  expect(second).toContain("Background #2");
+  await session.reload();
+  await session.navigateTree(root);
+  expect(await call("background", { id: 1 })).toContain("Unknown");
+  expect(await call("background", {})).toContain("Checks");
+  expect(await call("bash", { command: "sleep 0.6; echo third", background: true })).toContain(
+    "Background #3",
+  );
+  await session.reload();
+  await expect.poll(() => call("background", { id: 2 }), { timeout: 2500 }).toContain("second");
+  await expect.poll(() => call("background", { id: 3 }), { timeout: 2500 }).toContain("third");
+});
+
+it.each(["unsafe\u001b[0m", "\ufe0f"])(
+  "rejects unsafe or invisible job labels before starting the command: %j",
+  async (label) => {
+    const { call } = await start();
+    const marker = resolve(mkdtempSync(resolve(tmpdir(), "hl-label-")), "launched");
+    expect(
+      await call("bash", {
+        command: `touch '${marker}'`,
+        background: true,
+        label,
+      }),
+    ).toContain("single-line job label");
+    expect(existsSync(marker)).toBe(false);
+    expect(await call("background", {})).toBe("No background jobs");
+  },
+);
+
+it("keeps later jobs available after a saved directory loses its log", async () => {
+  const { session, call } = await start();
+  const hash = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const missing = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+  session.sessionManager.appendCustomEntry("pi-hl-background", missing);
+  await call("bash", { command: "echo healthy; sleep 1", background: true });
+  await session.reload();
+  expect(await call("background", {})).toContain("#1 unavailable");
+  expect(await call("background", { id: 2 })).toContain("healthy");
+});
+
+it("keeps a known exit status when the corresponding output is missing", async () => {
+  const { session, call } = await start();
+  const hash = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const dir = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+  writeFileSync(resolve(dir, "result"), "9");
+  session.sessionManager.appendCustomEntry("pi-hl-background", dir);
+  await session.reload();
+  expect(await call("background", { id: 1 })).toBe("exit 9 (output unavailable)");
+});
+
 it("keeps ids stable when an earlier log is unavailable", async () => {
   const { session, call } = await start();
   session.sessionManager.appendCustomEntry("pi-hl-background", "/tmp/not-an-owned-job");
@@ -420,13 +492,27 @@ it("cleans foreground files after cancellation", async () => {
   await expect.poll(dirs, { timeout: 1000 }).toEqual([]);
 });
 
+it("keeps the most recent decimal progress visible when the next line has no percentage", async () => {
+  const { call, widget } = await start();
+  await call("bash", {
+    command: "echo '12% then 42,5 %'; echo next; sleep 3",
+    background: true,
+  });
+  await expect.poll(() => widget(60).join(" ")).toContain("42.5%");
+  expect(widget(24).join(" ")).toContain("1 running");
+  await call("background", { id: 1, stop: true });
+});
+
 it("shows progress and opens the selected output from /bg", async () => {
   const { call, session, widget, notices } = await start();
   await call("bash", {
     command: "echo 'progress 35%'; sleep 3",
+    label: "Tests " + "x".repeat(58),
     background: true,
   });
   await expect.poll(() => widget(60).join(" ")).toContain("35%");
+  expect(widget(60).join(" ")).toContain("Tests");
+  expect(widget(30).join(" ")).toContain("Tests");
   expect(widget(10).every((row) => visibleWidth(row) <= 10)).toBe(true);
   await session.prompt("/bg");
   expect(notices.join(" ")).toContain("progress 35%");
