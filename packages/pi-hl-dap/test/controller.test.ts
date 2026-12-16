@@ -722,6 +722,70 @@ describe("DapController with vscode-js-debug Child sessions", () => {
     await session.dispose();
   });
 
+  test("reports a child lost during initialize only once", async () => {
+    const session = await createJsDapSession(
+      "children",
+      {},
+      500,
+      5_000,
+      {},
+      {
+        FAKE_CHILD_END: "initialize",
+      },
+    );
+    try {
+      const launched = await session.launch();
+      expect(launched.stop?.childSession).toBe("worker-b");
+      const finished = await session.continue();
+      expect(finished.snapshot).toMatchObject({
+        state: "terminated",
+        exitCode: 0,
+      });
+      expect([
+        ...(launched.rejectedChildSessions ?? []),
+        ...(finished.rejectedChildSessions ?? []),
+      ]).toMatchObject([{ name: "worker-a", message: stringContaining("transport") }]);
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  test("isolates child transport loss without a terminated event", async () => {
+    const failures: Error[] = [];
+    const session = await createJsDapSession(
+      "children",
+      {},
+      500,
+      5_000,
+      { onUnexpectedFailure: (error) => failures.push(error) },
+      { FAKE_CHILD_END: "eof" },
+    );
+    try {
+      const first = await session.launch();
+      const lost = first.stop?.childSession;
+      expect(["worker-a", "worker-b"]).toContain(lost);
+      const sibling = lost === "worker-a" ? "worker-b" : "worker-a";
+      const second = await session.continue();
+      expect(second.stop?.childSession).toBe(sibling);
+      await expect
+        .poll(() => second.rejectedChildSessions ?? session.status().rejectedChildSessions)
+        .toEqual([{ name: lost, message: stringContaining("transport") }]);
+      expect((await session.stack()).stackFrames?.at(0)?.name).toBe(sibling);
+      const finished = await session.continue();
+      expect(finished.snapshot).toMatchObject({
+        state: "terminated",
+        exitCode: 0,
+      });
+      expect([
+        ...(second.rejectedChildSessions ?? []),
+        ...(finished.rejectedChildSessions ?? []),
+      ]).toHaveLength(1);
+      expect(failures).toEqual([]);
+    } finally {
+      await session.dispose();
+    }
+  });
+
   test.each(["setBreakpoints", "pause"])(
     "surfaces a live Child session that refuses %s",
     async (command) => {
