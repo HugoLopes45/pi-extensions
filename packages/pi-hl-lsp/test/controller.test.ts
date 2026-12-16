@@ -995,6 +995,19 @@ it("reports a clean file from a pull-only server after the quiet window", async 
   expect(await events(spawnLog)).toEqual(["pull"]);
 });
 
+it("drops a withdrawn push error when the pull is empty for the same version", async () => {
+  const { instance, file, spawnLog } = await controller("pull-withdrawn", true, true, {
+    timeoutMs: 3000,
+  });
+  expect(await instance.query("diagnostics", file)).toMatchObject({
+    evidence: "revision_correlated",
+    reportedCount: 0,
+    reportedErrors: 0,
+    diagnostics: [],
+  });
+  expect(await events(spawnLog)).toEqual(["pull"]);
+});
+
 it("lists the pulled item and the pushed item for the same version", async () => {
   const { instance, file } = await controller("pull-and-push", true, true, {
     timeoutMs: 3000,
