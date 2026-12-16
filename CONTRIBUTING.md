@@ -83,6 +83,8 @@ After the checks pass on `main`, the `Plan releases` job of `.github/workflows/c
 
 Configure each package's npm trusted publisher with this repository, `ci.yml` and the `npm` environment. That environment allows the `main` branch and requires the owner's approval. A published version cannot be replaced: fix a bad release with a new version.
 
+To release one package, run `CI` manually on `main` and enter its exact public npm name. Check the planned package before approving the `npm` environment. A blank manual input runs checks only. Pushes to `main` still plan all pending releases.
+
 If the `Release` job fails after the npm publication, re-run the failed job: it skips the publication of a version that is already on npm, then creates the tag and the GitHub release.
 
 ## Provenance
