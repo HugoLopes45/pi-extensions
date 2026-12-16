@@ -178,7 +178,7 @@ The `recall` tool reads original session text, not the shortened context sent to
 - search earlier conversation text on the current branch, including removed and summarized messages;
 - read an entry's text by ID, with pagination for large entries.
 
-Search lists earlier `recall` results last so copies are less likely to hide original messages. Each group is newest first. Assistant calls and summaries keep their normal rank, even if they quote a query. New messages can shift page offsets.
+Search lists earlier `recall` results last so copies are less likely to hide original messages. Each group is newest first. On the same page, `id1 = id2` means both `recall` results have identical text. Either ID retrieves the full text. Assistant calls and summaries keep their normal rank, even if they quote a query. New messages can shift page offsets.
 
 Other branches and sessions are excluded. System prompt entries are not searched. Shell commands explicitly excluded from model context with `!!` are not available through `recall`.
 
