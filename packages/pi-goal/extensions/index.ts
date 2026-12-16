@@ -330,34 +330,34 @@ export default function goalExtension(pi: ExtensionAPI) {
     goal = invalidate(goal);
     pauseAndInterrupt(ctx, "User shell command");
   });
+  function invalidateForCall(ctx: ExtensionContext, current: Goal, cmd: unknown) {
+    const check =
+      typeof cmd === "string" && current.checks.find((c) => checkCommand(c.text) === cmd);
+    if (!check) {
+      const changed = invalidate(current);
+      if (changed !== current) save(ctx, changed);
+      return undefined;
+    }
+    if (check.ref && !check.stale)
+      save(ctx, {
+        ...current,
+        checks: current.checks.map((c) => (c === check ? { ...c, stale: true } : c)),
+      });
+    return cmd;
+  }
   pi.on("tool_result", (event, ctx) => {
     if (goal?.status !== "active" || event.toolName !== "bash") return;
-    const cmd = event.input.command;
-    if (typeof cmd === "string" && goal.checks.some((c) => checkCommand(c.text) === cmd)) {
-      // A background handoff succeeds before the command has an exit code.
-      if (!event.isError && Value.Check(successfulExit, event.structuredContent))
-        executed = { id: event.toolCallId, command: cmd };
-      return;
-    }
-    // A later tool_call handler may have changed a declared check into a mutation.
-    const changed = invalidate(goal);
-    if (changed !== goal) save(ctx, changed);
+    // A later handler can rewrite the request into another check or a mutation.
+    const cmd = invalidateForCall(ctx, goal, event.input.command);
+    // A background handoff succeeds before the command has an exit code.
+    if (cmd !== undefined && !event.isError && Value.Check(successfulExit, event.structuredContent))
+      executed = { id: event.toolCallId, command: cmd };
   });
   pi.on("tool_call", (event, ctx) => {
     if (goal?.status !== "active" || readOnlyTools.has(event.toolName)) return;
     availableRef = undefined;
     const cmd = event.toolName === "bash" ? event.input.command : undefined;
-    const check = typeof cmd === "string" && goal.checks.find((c) => checkCommand(c.text) === cmd);
-    if (check) {
-      if (check.ref && !check.stale)
-        save(ctx, {
-          ...goal,
-          checks: goal.checks.map((c) => (c === check ? { ...c, stale: true } : c)),
-        });
-      return;
-    }
-    const changed = invalidate(goal);
-    if (changed !== goal) save(ctx, changed);
+    invalidateForCall(ctx, goal, cmd);
   });
   function trackTools(event: TurnEndEvent, ctx: ExtensionContext) {
     if (event.message.role !== "assistant") return;
