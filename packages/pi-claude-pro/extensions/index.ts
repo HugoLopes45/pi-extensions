@@ -69,6 +69,16 @@ async function lookUpUsage(
   }
 }
 
+function expired({ resetsAt }: Pick<Limits, "resetsAt">): boolean {
+  return resetsAt !== undefined && resetsAt * 1000 <= Date.now();
+}
+
+function cachedUsage(last: Limits | undefined): Limits | undefined {
+  if (!last || expired(last)) return undefined;
+  const windows = last.windows.filter((window) => !expired(window));
+  return windows.length ? { ...last, windows } : undefined;
+}
+
 /** Header limits know the billing state; the usage endpoint fills missing windows. */
 async function planUsage(
   auth: Extract<Access, { kind: "subscription" }>,
@@ -76,11 +86,22 @@ async function planUsage(
   last: Limits | undefined,
   claudeCodeVersion: string | undefined,
 ): Promise<Pick<StatusInput, "limits" | "usageError">> {
-  if (last && last.windows.length > 0) return { limits: last };
+  const cached = cachedUsage(last);
+  if (cached) return { limits: cached };
   const usage = auth.firstParty
     ? await lookUpUsage(auth, modelId, claudeCodeVersion)
     : { usageError: "not available behind a proxy" };
   if (!last) return usage;
+  if (expired(last)) {
+    if (!usage.usageError) return usage;
+    const windows = last.windows.filter(
+      (window) => window.resetsAt !== undefined && !expired(window),
+    );
+    return {
+      ...usage,
+      limits: { exhausted: false, extraUsage: false, windows },
+    };
+  }
   return {
     limits: { ...last, windows: usage.limits?.windows ?? [] },
     ...(usage.usageError && { usageError: usage.usageError }),
