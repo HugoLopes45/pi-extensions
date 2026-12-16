@@ -6,6 +6,7 @@ import {
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { errorCode } from "pi-hl-utils/errors";
 import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
 import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
 import { registerSteering, subscribeSteering, hasSteering } from "pi-hl-utils/steering";
@@ -151,9 +152,17 @@ export default function background(pi: ExtensionAPI) {
       if (entry.type !== "custom" || entry.customType !== namespace) continue;
       // Every saved job owns its session-wide number, even when its log cannot be opened.
       const data = typeof entry.data === "string" ? { dir: entry.data } : entry.data;
-      const job = Value.Check(savedJob, data) && owned(data.dir, session) ? data : undefined;
-      jobs.push(job);
-      if (job) observer.track(job.dir, jobs.length, true, job.label);
+      const id = jobs.push(undefined);
+      try {
+        if (!Value.Check(savedJob, data) || !owned(data.dir, session)) continue;
+        observer.track(data.dir, id, true, data.label);
+        jobs[id - 1] = data;
+      } catch {
+        ctx.ui.notify(
+          "Background #" + id + " unavailable. Check command effects before retrying.",
+          "warning",
+        );
+      }
     }
     return observer;
   }
@@ -258,7 +267,13 @@ export default function background(pi: ExtensionAPI) {
   }
   function details(dir: string, id?: number) {
     const result = status(dir);
-    const output = tail(dir);
+    let output: string;
+    try {
+      output = tail(dir);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+      return result + " (output unavailable)";
+    }
     if (id && result !== "running") observer?.seen(dir, id);
     return result + " " + dir + "/output\n" + output;
   }

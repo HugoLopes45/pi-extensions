@@ -391,6 +391,33 @@ it.each(["unsafe\u001b[0m", "\ufe0f"])(
   },
 );
 
+it("keeps later jobs available after a saved directory loses its log", async () => {
+  const { session, call } = await start();
+  const hash = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const missing = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+  session.sessionManager.appendCustomEntry("pi-hl-background", missing);
+  await call("bash", { command: "echo healthy; sleep 1", background: true });
+  await session.reload();
+  expect(await call("background", {})).toContain("#1 unavailable");
+  expect(await call("background", { id: 2 })).toContain("healthy");
+});
+
+it("keeps a known exit status when the corresponding output is missing", async () => {
+  const { session, call } = await start();
+  const hash = createHash("sha256")
+    .update(session.sessionManager.getSessionId())
+    .digest("hex")
+    .slice(0, 16);
+  const dir = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+  writeFileSync(resolve(dir, "result"), "9");
+  session.sessionManager.appendCustomEntry("pi-hl-background", dir);
+  await session.reload();
+  expect(await call("background", { id: 1 })).toBe("exit 9 (output unavailable)");
+});
+
 it("keeps ids stable when an earlier log is unavailable", async () => {
   const { session, call } = await start();
   session.sessionManager.appendCustomEntry("pi-hl-background", "/tmp/not-an-owned-job");
@@ -485,6 +512,7 @@ it("shows progress and opens the selected output from /bg", async () => {
   });
   await expect.poll(() => widget(60).join(" ")).toContain("35%");
   expect(widget(60).join(" ")).toContain("Tests");
+  expect(widget(30).join(" ")).toContain("Tests");
   expect(widget(10).every((row) => visibleWidth(row) <= 10)).toBe(true);
   await session.prompt("/bg");
   expect(notices.join(" ")).toContain("progress 35%");

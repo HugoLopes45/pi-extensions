@@ -57,12 +57,12 @@ function progress(dir: string, name?: string) {
       return [
         formatDuration(now - birthtimeMs),
         previous === undefined ? undefined : previous + "%",
+        name,
         silent
           ? "silent 10m+"
           : previous !== undefined && age >= staleAfter
             ? "unchanged " + formatDuration(age)
             : estimate,
-        name,
       ];
     },
   };
