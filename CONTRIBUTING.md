@@ -4,7 +4,7 @@ Small, focused contributions are welcome. Discuss a large behavior change in an 
 
 ## Setup
 
-You need Node.js 22.19 or later. Corepack installs the pnpm version of `package.json`. The `fetch-vscode-js-debug.mjs` script downloads the pinned vscode-js-debug release that the pi-hl-dap tests use, and checks its hash.
+You need Node.js 22.19 or later. Install `fd` and `rg` (ripgrep) for Onlooker tests. CI sets `PI_OFFLINE=1` to prevent Pi from downloading missing tools. Corepack installs the pnpm version of `package.json`. The `fetch-vscode-js-debug.mjs` script downloads the pinned vscode-js-debug release that the pi-hl-dap tests use, and checks its hash.
 
 ```bash
 corepack enable pnpm

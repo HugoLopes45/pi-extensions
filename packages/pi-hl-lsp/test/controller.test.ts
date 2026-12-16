@@ -5,7 +5,7 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { expect, it, onTestFinished, vi } from "vitest";
 
@@ -72,20 +72,37 @@ async function controller(
   return { instance, file, spawnLog };
 }
 
+function waitForPush(spawnLog: string, file: string) {
+  return vi.waitFor(async () =>
+    expect(await events(spawnLog)).toContain(`pending diagnostics ${pathToFileURL(file).href}`),
+  );
+}
+
+// Finish startup on a different document so the timed readers still trigger a fresh didOpen.
+async function pushController() {
+  const state = await controller("slow-error-lines");
+  const other = join(dirname(state.file), "other.ts");
+  await writeFile(other, "const other = 1;\n");
+  await expect(state.instance.query("hover", other, position)).resolves.toMatchObject({
+    outcome: "completed",
+  });
+  return state;
+}
+
 it("shares one delayed push without letting a cancelled reader discard the other", async () => {
-  const { instance, file, spawnLog } = await controller("slow-error-lines");
+  const { instance, file, spawnLog } = await pushController();
   await writeFile(file, "ERROR\n");
   const first = instance.query("diagnostics", file, undefined, AbortSignal.timeout(2400));
-  await vi.waitFor(async () => expect(await events(spawnLog)).toContain("pending diagnostics"));
+  await waitForPush(spawnLog, file);
   const second = instance.query("diagnostics", file, undefined, AbortSignal.timeout(300));
   await expect(second).rejects.toThrow("No settled diagnostics before the timeout");
   await expect(first).resolves.toMatchObject({ diagnostics: [{ code: 2322 }] });
 });
 
 it("ends a superseded push wait instead of waiting for its deadline", async () => {
-  const { instance, file, spawnLog } = await controller("slow-error-lines");
+  const { instance, file, spawnLog } = await pushController();
   const first = instance.query("diagnostics", file, undefined, AbortSignal.timeout(2000));
-  await vi.waitFor(async () => expect(await events(spawnLog)).toContain("pending diagnostics"));
+  await waitForPush(spawnLog, file);
   await writeFile(file, "ERROR\n");
   await Promise.all([
     expect(first).rejects.toThrow("superseded"),
