@@ -79,8 +79,8 @@ function waitForPush(spawnLog: string, file: string) {
 }
 
 // Finish startup on a different document so the timed readers still trigger a fresh didOpen.
-async function pushController() {
-  const state = await controller("slow-error-lines");
+async function pushController(mode = "slow-error-lines") {
+  const state = await controller(mode);
   const other = join(dirname(state.file), "other.ts");
   await writeFile(other, "const other = 1;\n");
   await expect(state.instance.query("hover", other, position)).resolves.toMatchObject({
@@ -99,17 +99,27 @@ it("shares one delayed push without letting a cancelled reader discard the other
   await expect(first).resolves.toMatchObject({ diagnostics: [{ code: 2322 }] });
 });
 
+it("returns superseded when the disk changes before diagnostics arrive", async () => {
+  const { instance, file } = await controller("push-disk-race");
+  const result = await instance.query("diagnostics", file);
+  expect(await readFile(file, "utf8")).toBe("ERROR\n");
+  expect(result).toMatchObject({ outcome: "superseded" });
+  expect(result).not.toHaveProperty("diagnostics");
+});
+
 it("ends a superseded push wait instead of waiting for its deadline", async () => {
-  const { instance, file, spawnLog } = await pushController();
+  const { instance, file, spawnLog } = await pushController("push-on-change");
   const first = instance.query("diagnostics", file, undefined, AbortSignal.timeout(2000));
   await waitForPush(spawnLog, file);
   await writeFile(file, "ERROR\n");
   await Promise.all([
     expect(first).rejects.toThrow("superseded"),
     expect(instance.query("diagnostics", file)).resolves.toMatchObject({
+      evidence: "revision_correlated",
       diagnostics: [{ code: 2322 }],
     }),
   ]);
+  expect(await events(spawnLog)).toContain(`stale publication ${pathToFileURL(file).href}`);
 });
 
 it("reads CR-only files at the server's line numbers", async () => {
@@ -255,26 +265,25 @@ it("answers with a timeout whose half and tenth are not whole milliseconds", asy
 it(
   "answers with a timeout shorter than the time kept for the post-read edit check",
   async () => {
-    const { instance, file } = await controller("normal", true, true, {
+    const { instance, file } = await controller("slow-init", true, true, {
       timeoutMs: 200,
     });
-    // On a loaded machine 200 ms can be too short: the start continues across retries, and a request deadline is a valid answer.
-    const hover = async (): Promise<string> =>
-      instance.query("hover", file, { line: 1, column: 7 }).then(
-        (result) => result.outcome,
-        (error: unknown) => {
-          if (error instanceof Error && error.message.includes("still starting")) return hover();
-          return error instanceof Error ? error.name : "non-error rejection";
-        },
-      );
-    expect(["completed", "TimeoutError"]).toContain(await hover());
-    // A start that ran out of its budget also rejects with a TimeoutError; only a running server proves a request deadline.
-    const status = await instance.serverStatus();
-    const states =
-      "servers" in status
-        ? status.servers.flatMap((server) => server.instances.map((listed) => listed.state))
-        : [];
-    expect(states).toEqual(["running"]);
+    await expect(instance.query("hover", file, position)).rejects.toThrow("still starting");
+    const expectRunning = async (openDocuments: number) => {
+      const status = await instance.serverStatus();
+      expect(
+        "servers" in status && status.servers.flatMap((server) => server.instances),
+      ).toMatchObject([{ state: "running", openDocuments }]);
+    };
+    // Give the first didOpen the full query budget, not the remainder of a startup retry.
+    await vi.waitFor(() => expectRunning(0), { timeout: STARTUP_TIMEOUT_MS });
+
+    const answer = await instance.query("hover", file, position).then(
+      (result) => result.outcome,
+      (error: unknown) => (error instanceof Error ? error.name : "non-error rejection"),
+    );
+    expect(["completed", "TimeoutError"]).toContain(answer);
+    await expectRunning(1);
   },
   STARTUP_TIMEOUT_MS + 10_000,
 );
