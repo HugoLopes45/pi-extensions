@@ -23,7 +23,7 @@ No Anthropic API key. No Claude Code install. No extra npm dependencies: it uses
 
 ## Quick start
 
-You need Pi 1.0.3 or later, Node.js 22.19 or later, and a Claude Pro, Max or Ultra subscription.
+You need Pi 1.10.0, Node.js 22.19 or later, and a Claude Pro, Max or Ultra subscription.
 
 1. Install the package with the command above.
 2. Start Pi.
@@ -59,7 +59,7 @@ Without the menu, use `/claude-pro status`, `/claude-pro on` and `/claude-pro of
 ## How it works
 
 - The extension sends each subscription request as Claude Code does: user agent, `x-app` header, session header and billing block.
-- Pi 1.5.1 continues a message thread without a system prompt. The extension adds the billing block to these requests too, so Anthropic does not refuse them with HTTP 429.
+- Pi continues a message thread without a system prompt. The extension adds the billing block to these requests too, so Anthropic does not refuse them with HTTP 429.
 - The extension sends Claude Code version 2.1.322. When a model requires a newer version, Anthropic names it in the error. The extension retries once with that version and keeps it for the session.
 - When a limit is spent, the error names the limit and, if Anthropic sends it, the reset time. Pi does not retry these requests. A temporary 429 stays retryable.
 - The extension moves Pi's documentation section from the system prompt to the start of the first user message. Only complete `<docs>` blocks that start with `Pi documentation` are moved. Custom documentation, instructions, tools and skills stay in place, including prompts that other extensions return.
@@ -83,7 +83,7 @@ Set the options under the `claude-pro` key of `~/.pi/agent/settings.json`, or of
 
 - **Unofficial.** Anthropic does not support this package. Using a subscription outside Claude Code can break the Anthropic Consumer Terms. You accept this risk.
 - **Server contract.** Requests work only while Anthropic accepts the Claude Code identity that this package sends. Anthropic does not publish this contract and can change it at any time. The offline tests cannot detect such a change. `check:live` tests the current contract; see [CONTRIBUTING.md](https://github.com/HugoLopes45/pi-extensions/blob/main/CONTRIBUTING.md).
-- **Pi versions.** The extension does not enforce a Pi version. CI tests Pi 1.0.3, the lockfile baseline and the latest published Pi packages, on pull requests and on pushes to `main`. A future Pi API change can still break it.
+- **Pi version.** Only Pi 1.10.0 is supported.
 
 ## Troubleshooting
 

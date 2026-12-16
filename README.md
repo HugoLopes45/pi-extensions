@@ -1,6 +1,6 @@
 # Pi Extensions
 
-Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintained by Hugo Lopes for his own work. Each extension installs on its own.
+Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintained by Hugo Lopes for his own work. Each extension installs on its own and targets Pi 1.10.0 only.
 
 > **Security:** Pi extensions run with your full system permissions and can execute any code. Install only extensions you trust, and read their source if you can.
 
