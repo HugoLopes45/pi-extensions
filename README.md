@@ -6,49 +6,53 @@ Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintai
 
 ## Extensions
 
-| Extension                                            | What it does                                                       | Install                                                     |
-| ---------------------------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------- |
-| [pi-context-kit](packages/pi-context-kit#readme)     | Keeps long sessions clear by putting old, unneeded context aside.  | `pi install npm:pi-context-kit`                             |
-| [pi-claude-pro](packages/pi-claude-pro#readme)       | Lets Pi use a Claude Pro, Max or Ultra plan instead of an API key. | `pi install npm:pi-claude-pro`                              |
-| [pi-onlooker](packages/pi-onlooker#readme)           | A second model checks the agent's work while it runs.              | `pi install npm:pi-onlooker`                                |
-| [pi-hl-lsp](packages/pi-hl-lsp#readme)               | Navigate code and apply edits from configured language servers.    | `pi install npm:pi-hl-lsp`                                  |
-| [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`                                  |
-| [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background` (after first release)     |
-| [@hugolopes45/pi-todo](packages/pi-todo#readme)      | Tracks unfinished work on the current session branch.              | `pi install npm:@hugolopes45/pi-todo` (after first release) |
-| [@hugolopes45/pi-goal](packages/pi-goal#readme)      | Keeps Pi working until each deliverable has reported evidence.     | `pi install npm:@hugolopes45/pi-goal` (after first release) |
+The commands below install the latest npm releases, not necessarily the code on `main`. For LSP and DAP, [check version availability](#lsp-and-dap) first.
 
-Read an extension's README before you install it. It lists what the extension needs and its limits.
+| Extension                                            | What it does                                                       | Install                               |
+| ---------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------- |
+| [pi-context-kit](packages/pi-context-kit#readme)     | Keeps long sessions clear by putting old, unneeded context aside.  | `pi install npm:pi-context-kit`       |
+| [pi-claude-pro](packages/pi-claude-pro#readme)       | Lets Pi use a Claude Pro, Max or Ultra plan instead of an API key. | `pi install npm:pi-claude-pro`        |
+| [pi-onlooker](packages/pi-onlooker#readme)           | A second model checks the agent's work while it runs.              | `pi install npm:pi-onlooker`          |
+| [pi-hl-lsp](packages/pi-hl-lsp#readme)               | Navigate code and apply edits from configured language servers.    | `pi install npm:pi-hl-lsp`            |
+| [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`            |
+| [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background`     |
+| [@hugolopes45/pi-todo](packages/pi-todo#readme)      | Tracks unfinished work on the current session branch.              | `pi install npm:@hugolopes45/pi-todo` |
+| [@hugolopes45/pi-goal](packages/pi-goal#readme)      | Keeps Pi working until each deliverable has reported evidence.     | `pi install npm:@hugolopes45/pi-goal` |
+
+### LSP and DAP
+
+The Pi 1.10.0 releases start at `pi-hl-lsp` 2.0.0 and `pi-hl-dap` 1.0.0. Check the version you need before installing:
+
+```bash
+npm view pi-hl-lsp@2.0.0 version
+npm view pi-hl-dap@1.0.0 version
+```
+
+If npm cannot find the requested version, check the [releases](https://github.com/HugoLopes45/pi-extensions/releases) before proceeding. The older 0.x packages do not contain the code documented here. Read the package README for server or adapter setup.
 
 ## Get started
 
-If Pi already works on your computer, go to [Install an extension](#install-an-extension).
+These extensions require Pi **1.10.0** and Node.js **22.19.0 or later**. Check your versions in a terminal:
 
-1. Open a terminal window:
-   - macOS: press <kbd>Cmd</kbd> + <kbd>Space</kbd>, type `Terminal`, then press <kbd>Enter</kbd>.
-   - Windows: press the <kbd>Windows</kbd> key, type `PowerShell`, then press <kbd>Enter</kbd>.
-   - Linux: open your terminal application.
-2. Copy the official Pi installer line for your computer, paste it into the terminal, then press <kbd>Enter</kbd>.
+```bash
+node --version
+pi --version
+```
 
-   macOS or Linux:
+If Pi is missing, install the supported version with npm:
 
-   ```bash
-   curl -fsSL https://pi.dev/install.sh | sh
-   ```
+```bash
+npm install --global @earendil-works/pi-coding-agent@1.10.0
+```
 
-   Windows:
-
-   ```shell
-   powershell -c "irm https://pi.dev/install.ps1 | iex"
-   ```
-
-3. Type `pi`, then press <kbd>Enter</kbd>. Pi starts.
-4. In Pi, type `/login`, press <kbd>Enter</kbd>, then follow the steps to connect your AI provider account or API key.
+If you already use another Pi version, avoid replacing it until you have checked your other extensions.
 
 ## Install an extension
 
 1. Quit Pi if it is open: press <kbd>Ctrl</kbd> + <kbd>C</kbd> two times.
 2. Copy the install line of the extension from the [Extensions](#extensions) table, paste it into the terminal, then press <kbd>Enter</kbd>.
-3. Type `pi`, then press <kbd>Enter</kbd>. The extension is now active.
+3. Run `pi list` to confirm the package is configured, then start `pi` and check for loading errors.
+4. On first use, run `/login` in Pi to connect your model provider.
 
 ## Manage your extensions
 
@@ -60,7 +64,7 @@ pi update npm:<extension>       # get the newest version
 pi remove npm:<extension>       # remove the extension
 ```
 
-Start Pi again to use the change.
+Start Pi again to use the change. Use `pi update --extensions` to update packages without upgrading Pi itself.
 
 ## Get help
 

@@ -59,11 +59,15 @@ jobs:
           search-tools/usr/bin/rg --version
           echo "$RUNNER_TEMP/search-tools/usr/bin" >> "$GITHUB_PATH"
       - run: pnpm run verify
-      - name: Check the README extension table
+      - name: Check installation commands in the repository and package READMEs
         run: |
           for manifest in packages/*/package.json; do
             if [ "$(jq -r '.private // false' "$manifest")" = true ]; then continue; fi
             package=$(jq -r .name "$manifest")
+            if ! grep -Fxq "pi install npm:$package" "${manifest%/*}/README.md"; then
+              echo "${manifest%/*}/README.md needs the command: pi install npm:$package" >&2
+              exit 1
+            fi
             if ! grep -F "| [$package](${manifest%/*}#readme)" README.md | grep -F "\`pi install npm:$package\`" > /dev/null; then
               echo "README.md needs an Extensions row for $package with \`pi install npm:$package\`." >&2
               exit 1
