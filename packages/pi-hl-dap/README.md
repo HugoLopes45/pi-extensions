@@ -23,7 +23,7 @@ Configure an adapter and a launch profile before asking Pi to debug a program.
 
 ## Quick start
 
-You need macOS or Linux, Node.js 22.19 or later, Pi 1.5.2 or later, and a user-managed Debug Adapter executable. It is verified on macOS arm64 and Linux arm64 with Pi 1.5.2. Windows is unsupported.
+You need macOS or Linux, Node.js 22.19 or later, Pi 1.10.0, and a user-managed Debug Adapter executable. Windows is unsupported.
 
 1. Install the package with the command above.
 2. Add an adapter and a launch profile under `hlDap` in Pi settings, as shown in [Settings](#settings).
@@ -202,7 +202,7 @@ Rust and Swift through `lldb-dap` 21.0.0 (LLVM, from Xcode) and Python through `
 
 | Adapter or version                | Status                                                                                                       |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `vscode-js-debug` 1.117.0         | Supported. The real adapter tests pass on macOS arm64 with Pi 1.5.2.                                         |
+| `vscode-js-debug` 1.117.0         | Supported. The integration suite uses the pinned adapter.                                                    |
 | `lldb-dap` 21.0.0                 | Supported for Rust and Swift command-line fixtures on macOS arm64. Synthetic smokes only.                    |
 | `debugpy` 1.8.20 (Python 3.9.6)   | Supported on macOS arm64 for stdio, and TCP parent-and-child fixtures. Synthetic public-session smokes only. |
 | Other `vscode-js-debug` versions  | Not certified                                                                                                |
@@ -220,7 +220,7 @@ Pi HL DAP supports configured stdio and TCP adapters, one active Debug Session, 
 
 Trusted project settings can run arbitrary local executables with Pi's permissions. Review adapter commands and configuration before trusting a project.
 
-The test suite covers macOS arm64 and Linux arm64 with Pi 1.5.2, including the pinned real `vscode-js-debug` adapter. Rust, Swift, and Python synthetic smoke coverage is macOS arm64 only. Node.js 22.19 is the supported minimum. Real-model acceptance is unverified; this build is not certified with a real model. Windows is unsupported: HL DAP stops adapters through POSIX owned process groups, and tests that depend on them are skipped there.
+The test suite includes the pinned real `vscode-js-debug` adapter. Rust, Swift, and Python synthetic smoke coverage is macOS arm64 only. Node.js 22.19 is the supported minimum. Real-model acceptance is unverified; this build is not certified with a real model. Windows is unsupported: HL DAP stops adapters through POSIX owned process groups, and tests that depend on them are skipped there.
 
 On Linux, shutdown confirms that an owned process group is gone before it reports success. A container whose PID 1 does not reap orphans keeps a killed descendant visible, so shutdown fails within `shutdownMs` instead of claiming success; run the container with an init such as `docker run --init`.
 

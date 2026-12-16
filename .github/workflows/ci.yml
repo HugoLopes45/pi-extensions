@@ -70,85 +70,27 @@ jobs:
             fi
           done
 
-  # Each package declares its oldest supported Pi in engines.pi. It is checked on that version and on the latest.
-  pi-versions:
-    name: Pi versions
-    runs-on: ubuntu-latest
-    outputs:
-      versions: ${{ steps.versions.outputs.versions }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: versions
-        run: |
-          versions=$(jq --slurp --compact-output '[.[] | if (.engines.pi // "") | test("^>=[0-9]+\\.[0-9]+\\.[0-9]+$") then .engines.pi | ltrimstr(">=") else error("\(.name) needs engines.pi set to \">=X.Y.Z\"") end] + ["latest"] | unique' packages/*/package.json)
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-
+  # Required by the main ruleset. Both Node jobs run the full suite on the pinned Pi SDK.
   pi-compat:
-    name: Pi ${{ matrix.pi }}
-    needs: pi-versions
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        pi: ${{ fromJSON(needs.pi-versions.outputs.versions) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - run: corepack enable pnpm
-      # Pi's packages depend on each other with caret ranges, so each one is pinned to match a real install.
-      - name: Pin Pi ${{ matrix.pi }}
-        # Explicit bash adds pipefail, so a failed registry lookup fails the step.
-        shell: bash
-        run: |
-          # A Pi release is pi-coding-agent and the @earendil-works packages it depends on, transitively.
-          packages=@earendil-works/pi-coding-agent
-          while :; do
-            found=$packages
-            for package in $packages; do
-              dependencies=$(npm view "$package@$PI_VERSION" dependencies --json | jq --raw-output '(if type == "array" then .[0] else . end) | keys[] | select(startswith("@earendil-works/"))')
-              found=$(printf '%s\n' "$found" "$dependencies" | awk NF | sort -u)
-            done
-            [ "$found" = "$packages" ] && break
-            packages=$found
-          done
-          for package in $packages; do
-            version=$(npm view "$package@$PI_VERSION" version)
-            yq --inplace ".overrides[\"$package\"] = \"$version\" | (.overrides[] | key) style=\"double\"" pnpm-workspace.yaml
-          done
-          pnpm install --no-frozen-lockfile --ignore-scripts
-        env:
-          PI_VERSION: ${{ matrix.pi }}
-      - name: Prepare pinned DAP integration fixture
-        run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
-      - name: Prepare Onlooker search tools
-        run: *search-tools
-      - if: matrix.pi != 'latest'
-        name: Check the packages whose oldest supported Pi is ${{ matrix.pi }}
-        run: |
-          filters=$(jq --raw-output --arg pi ">=$PI_VERSION" 'select(.engines.pi == $pi) | "--filter=\(.name)"' packages/*/package.json)
-          mapfile -t args <<< "$filters"
-          pnpm "${args[@]}" run check
-        env:
-          PI_VERSION: ${{ matrix.pi }}
-      - if: matrix.pi == 'latest'
-        run: pnpm run verify
-
-  # The matrix changes with engines.pi, so the main ruleset requires this job instead of each version.
-  pi-compat-result:
     name: Pi compatibility
-    needs: pi-compat
+    needs: check
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - if: needs.pi-compat.result != 'success'
+      - if: needs.check.result != 'success'
         run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the single supported Pi release
+        run: |
+          jq -es --arg pi '1.10.0' '
+            all(.[];
+              .engines.pi == $pi and
+              .devDependencies["@earendil-works/pi-coding-agent"] == $pi and
+              all(.devDependencies | to_entries[] | select(.key | startswith("@earendil-works/pi-")); .value == $pi)
+            )
+          ' packages/*/package.json
 
   workflow-security:
     name: Workflow security

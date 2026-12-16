@@ -39,7 +39,7 @@ The agent reads it at its next step and corrects its work. You do nothing.
 
 ## Quick start
 
-You need Pi 1.5.1 or later and Node.js 22.19 or later.
+You need Pi 1.10.0 and Node.js 22.19 or later.
 
 1. Install the package with the command above.
 2. In Pi, run `/onlooker on --global`. The Onlooker stays off until you turn it on.

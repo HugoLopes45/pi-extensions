@@ -22,7 +22,7 @@ Run `/reload` in an open session. Do not load another extension that registers `
 
 ## Quick start
 
-Use Node.js 22.19 or later and Pi 1.9 or later with the `goal` tool enabled.
+Use Node.js 22.19 or later and Pi 1.10.0 with the `goal` tool enabled.
 
 1. Paste the following as a single multiline command. Each nonempty line is a separate deliverable.
 
