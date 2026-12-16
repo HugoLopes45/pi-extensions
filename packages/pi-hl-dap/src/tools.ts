@@ -433,8 +433,9 @@ const RUNS_DEBUGGEE_CODE: ToolAnnotations = {
   openWorldHint: true,
 };
 const EXECUTION_WAIT =
-  "until stop or exit. Timeout or steer leaves it running; use hl_dap_status or hl_dap_pause.";
-const STATE_FAILURE = "Invalid state returns `state` and an `error` message.";
+  "and wait until the Debuggee stops, exits, the execution timeout passes, or a steer message is queued for this session (then it is still running; check with hl_dap_status or interrupt it with hl_dap_pause).";
+const STATE_FAILURE =
+  "A call the Debug Session state does not allow returns an error result with the current `state` and an `error` message.";
 
 type DapNoParametersOperation = Extract<
   DapToolParameters,
@@ -484,7 +485,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
   return [
     defineTool<typeof DapLaunchParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("launch", "DAP launch"),
-      description: `Launch one configured program and wait ${EXECUTION_WAIT} Requires no active session. Omit profile only if exactly one is valid. launch_arguments overlays profile arguments; program, args and cwd take precedence. Supported worker and child stops name child_session. ${STATE_FAILURE}`,
+      description: `Start a Debug Session from a Launch Profile ${EXECUTION_WAIT} The profile may be omitted only when exactly one valid Launch Profile exists; program, args, and cwd replace the profile's arguments, and launch_arguments merges adapter launch arguments over the profile's arguments for this launch (program, args, and cwd still win). With an adapter that declares Debug targets, Child sessions (worker threads and child processes, such as a test runner's workers) are debugged too: breakpoints bind in them, and a stop in one names it in child_session. Fails while a Debug Session is active. ${STATE_FAILURE}`,
       promptSnippet: "Debug a program through one configured Debug Session",
       exposure: "direct",
       annotations: RUNS_DEBUGGEE_CODE,
@@ -533,21 +534,21 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     createNoParametersTool(
       "next",
       "DAP step over",
-      `Step over the current line and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Step the stopped Debuggee over the current line ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
     createNoParametersTool(
       "step_in",
       "DAP step in",
-      `Step into the current call and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Step the stopped Debuggee into the call on the current line ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
     createNoParametersTool(
       "step_out",
       "DAP step out",
-      `Step out of the current function and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Run the stopped Debuggee until the current function returns ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
@@ -565,7 +566,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     ),
     defineTool<typeof DapStackParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("stack", "DAP stack"),
-      description: `List Stack Frames of the stopped Debuggee. Defaults to the stopped thread, start 0, and count 20. ${STATE_FAILURE}`,
+      description: `List Stack Frames of the stopped Debuggee. Defaults to the stopped thread, start 0, and count 20. start + count must not exceed 1000. ${STATE_FAILURE}`,
       exposure: "direct",
       annotations: READ_ONLY,
       parameters: DapStackParametersSchema,
@@ -583,7 +584,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     }),
     defineTool<typeof DapVariablesParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("variables", "DAP variables"),
-      description: `List variables of the stopped Debuggee. Exactly one of frame_id (the scopes of a Stack Frame; expensive scopes such as Global are listed but not expanded) or variables_reference (children of a value or of an unexpanded scope) is required, never both; start and count (default 100) page each list. ${STATE_FAILURE}`,
+      description: `List variables of the stopped Debuggee. Exactly one of frame_id (the scopes of a Stack Frame; expensive scopes such as Global are listed but not expanded) or variables_reference (children of a value or of an unexpanded scope) is required, never both; start and count (default 100) page each list. start + count must not exceed 1000. ${STATE_FAILURE}`,
       exposure: "direct",
       annotations: READ_ONLY,
       parameters: DapVariablesParametersSchema,

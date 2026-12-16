@@ -5,12 +5,14 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { isRecord } from "pi-hl-utils/record";
 import { objectContaining, stringContaining, stringMatching } from "pi-hl-utils/testing/matchers";
 import { afterEach, describe, expect, test, vi, type MockInstance } from "vitest";
 
+import { DapConnection } from "../src/adapter.js";
 import { createDapArtifacts, type DapArtifacts } from "../src/artifacts.js";
 import { DapController, DapError, type DapSnapshot } from "../src/controller.js";
 import { DAP_ADAPTER_PRESETS } from "../src/presets.js";
@@ -1481,7 +1483,7 @@ describe("DapController", () => {
     },
   );
 
-  test.skipIf(process.platform === "win32").each(["launch", "stop"] as const)(
+  test.skipIf(process.platform === "win32").each(["launch", "stop", "invalid profile"] as const)(
     "acknowledges failed cleanup once through %s before a later launch",
     async (recoveryOperation) => {
       const tracking = trackOwnedProcesses();
@@ -1505,7 +1507,11 @@ describe("DapController", () => {
         if (initial?.status !== "rejected") throw new Error("Expected original cleanup failure");
         expect(initial.reason).toMatchObject({ kind: "adapter" });
         kill.mockRestore();
-        const [recovery] = await Promise.allSettled([session[recoveryOperation]()]);
+        const [recovery] = await Promise.allSettled([
+          recoveryOperation === "invalid profile"
+            ? session.launch({ profile: "missing" })
+            : session[recoveryOperation](),
+        ]);
         if (recovery?.status !== "rejected") throw new Error("Expected explicit recovery warning");
         const error: unknown = recovery.reason;
         expect(error).toBeInstanceOf(DapError);
@@ -2085,27 +2091,147 @@ describe("DapController", () => {
     },
   );
 
-  test("bounds overfull adapter pages without guessing a nonzero offset", async () => {
-    const { session } = await createSession({
-      stopOnEntry: true,
-      ignorePaging: true,
-    });
+  test.each([
+    { ignorePaging: true, count: 1 },
+    { ignorePaging: true, count: 2 },
+    { ignorePaging: true, count: 3 },
+    { ignorePaging: false, count: 1 },
+    { ignorePaging: false, count: 3 },
+  ])(
+    "returns the requested offset once (ignorePaging=$ignorePaging, count=$count)",
+    async ({ ignorePaging, count }) => {
+      const { session } = await createSession({ stopOnEntry: true, ignorePaging });
+      try {
+        await session.launch();
+        const page = { start: 1, count };
+        const stack = await session.stack(page);
+        const expanded = await session.variables({ variablesReference: 20, ...page });
+        const frame = await session.variables({ frameId: 10, ...page });
+        expect.soft(stack.stackFrames?.map(({ id }) => id)).toEqual([11]);
+        expect.soft(expanded.variables?.map(({ name }) => name)).toEqual(["nested"]);
+        expect(frame.variableGroups?.[0]?.variables?.map(({ name }) => name)).toEqual(["nested"]);
+        expect((await session.stack({ count: 1 })).stackFrames?.map(({ id }) => id)).toEqual([10]);
+        expect(
+          (await session.variables({ variablesReference: 20, count: 1 })).variables?.map(
+            ({ name }) => name,
+          ),
+        ).toEqual(["answer"]);
+      } finally {
+        await session.dispose();
+      }
+    },
+  );
+
+  test("rejects unverifiable page depths instead of returning the first rows", async () => {
+    const { session } = await createSession({ stopOnEntry: true, ignorePaging: true });
     try {
       await session.launch();
-      const stack = await session.stack({ count: 1 });
-      expect(stack.stackFrames?.map(({ id }) => id)).toEqual([10]);
-      const page = await session.variables({ variablesReference: 20, count: 1 });
-      expect(page.variables?.map(({ name }) => name)).toEqual(["answer"]);
-      const frame = await session.variables({ frameId: 10, count: 1 });
-      expect(frame.variableGroups?.[0]?.variables).toHaveLength(1);
-      await expect(session.stack({ start: 1, count: 1 })).rejects.toThrow("offset");
+      expect((await session.stack({ start: 999, count: 1 })).stackFrames).toEqual([]);
+      await expect(session.stack({ start: 999, count: 2 })).rejects.toThrow("1000");
+      await expect(session.variables({ frameId: 10, start: 1000 })).rejects.toThrow("1000");
       await expect(
-        session.variables({ variablesReference: 20, start: 1, count: 1 }),
-      ).rejects.toThrow("offset");
+        session.variables({ variablesReference: 20, start: Number.MAX_SAFE_INTEGER }),
+      ).rejects.toThrow("1000");
     } finally {
       await session.dispose();
     }
   });
+
+  test("does not attribute delayed terminal callbacks to the next launch", async () => {
+    const { session } = await createSession();
+    const tracking = trackOwnedProcesses();
+    try {
+      await session.launch({
+        launchArguments: { runInTerminalArgs: [process.execPath, "-e", "process.stdin.resume()"] },
+      });
+      const terminal = tracking.spawn.mock.results[1];
+      if (terminal?.type !== "return") throw new Error("Missing terminal process");
+      const { stdout, stderr } = terminal.value;
+      if (!stdout || !stderr) throw new Error("Missing terminal streams");
+      await session.stop();
+      await session.launch();
+      stdout.emit("data", "stale stdout A");
+      stderr.emit("data", "stale stderr A");
+      expect(session.status().output).toBe("");
+      expect((await session.stop()).output).toBe("");
+    } finally {
+      tracking.restore();
+      await session.dispose();
+    }
+  });
+
+  test("ignores a child connection rejected after the next launch", async () => {
+    const session = await createPromotedSession("thread-collision", {
+      channels: {
+        sessions: "promoted",
+        firstSessionIsPrimary: false,
+        targetIdKey: "__pendingTargetId",
+      },
+    });
+    const connection = Promise.withResolvers<never>();
+    const connect = vi
+      .spyOn(DapConnection.prototype, "connectTargetChannel")
+      .mockReturnValueOnce(connection.promise);
+    try {
+      await session.launch();
+      await waitFor(() => connect.mock.calls.length === 1);
+      await session.stop();
+      await session.launch();
+      connection.reject(new Error("late rejection A"));
+      await nextTurn();
+      expect(session.status().rejectedChildSessions).toBeUndefined();
+    } finally {
+      connect.mockRestore();
+      await session.dispose();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "keeps late runInTerminal output across an invalid profile but not the next launch",
+    async () => {
+      const { session } = await createSession();
+      const tracking = trackOwnedProcesses();
+      try {
+        const first = await session.launch({
+          launchArguments: {
+            runInTerminalArgs: [
+              process.execPath,
+              "-e",
+              `process.once("SIGTERM", () => process.stdout.write("late-A\\n", () => process.exit(0)));
+               process.stdin.resume();
+               process.stdout.write("ready\\n");`,
+            ],
+          },
+        });
+        await waitFor(() => (first.output + session.status().output).includes("ready\n"));
+        // External adapter exit starts cleanup without a stop call consuming the final output.
+        process.kill(ownedAdapterPid(tracking), "SIGTERM");
+        await waitFor(() => session.status().output.includes("late-A\n"));
+        await expect(session.launch({ profile: "missing" })).rejects.toThrow(
+          "unknown Launch Profile",
+        );
+        const previous = session.status();
+        expect(previous.snapshot.state).toBe("terminated");
+        expect(previous.output).toContain("late-A\n");
+
+        const second = await session.launch({
+          launchArguments: {
+            runInTerminalArgs: [
+              process.execPath,
+              "-e",
+              "process.stdout.write('only-B\\n'); process.stdin.resume();",
+            ],
+          },
+        });
+        await waitFor(() => (second.output + session.status().output).includes("only-B\n"));
+        expect(second.output + session.status().output).not.toContain("late-A");
+        expect((await session.stop()).output).not.toContain("late-A");
+      } finally {
+        tracking.restore();
+        await session.dispose();
+      }
+    },
+  );
 
   test("decodes a UTF-8 character that runInTerminal output splits across chunks", async () => {
     const directory = await mkdtemp(join(tmpdir(), "pi-hl-dap-utf8-"));

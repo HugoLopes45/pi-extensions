@@ -49,13 +49,9 @@ export class DapOutputBuffer {
 
   drain(): DapOutputChunk {
     const result = this.peek();
-    this.clear();
-    return result;
-  }
-
-  clear(): void {
     this.written = 0;
     this.content = Buffer.alloc(0);
+    return result;
   }
 }
 

@@ -36,6 +36,7 @@ import {
   RunInTerminalArgumentsSchema,
   StartDebuggingArgumentsSchema,
 } from "./protocol.js";
+import { DAP_MAX_PAGE_END } from "./schemas.js";
 import type { DapAdapterDefinition, DapLaunchProfile, ResolvedDapSettings } from "./settings.js";
 
 /** State failure a Debug Session reports for every launch that follows its shutdown. */
@@ -48,12 +49,16 @@ const VALID_PROFILE_LIST_LIMIT = 10;
 const RUN_IN_TERMINAL_STOPPING_MESSAGE =
   "HL DAP: runInTerminal was refused because the Debug Session is stopping";
 
-function boundedPage<T>(rows: T[], start: number, count: number): T[] {
-  if (rows.length <= count) return rows;
-  // An adapter that ignores count may also have ignored start. Never label guessed rows.
-  if (start !== 0)
-    throw new DapError("protocol", "Adapter exceeded the page size; cannot verify the offset");
-  return rows.slice(0, count);
+// An adapter can ignore the offset even if the response fits. Request a bounded prefix instead.
+function pageEnd(start: number, count: number): number {
+  const end = start + count;
+  if (!Number.isInteger(end) || end < 1 || end > DAP_MAX_PAGE_END)
+    throw new DapError("configuration", `start + count must be between 1 and ${DAP_MAX_PAGE_END}`);
+  return end;
+}
+
+function fromPrefix<T>(rows: T[], start: number, end: number): T[] {
+  return start === 0 && rows.length <= end ? rows : rows.slice(start, end);
 }
 
 /** Classified configuration, state, protocol, or Debug Adapter failure. */
@@ -248,6 +253,7 @@ interface DapTarget {
 }
 
 interface ActiveDapSession {
+  readonly rejectedChildSessions: DapRejectedChildSession[];
   readonly adapter: DapAdapterDefinition;
   /** Value every channel sends as `initialize.adapterID`. */
   readonly adapterID: string;
@@ -565,11 +571,11 @@ function dapRequestOptions(signal: AbortSignal | undefined, timeoutMs?: number):
 
 /** Own one configured Debug Session at a time and retain Desired Breakpoints across launches. */
 export class DapController {
-  private readonly output = new DapOutputBuffer();
+  private output = new DapOutputBuffer();
   private readonly desiredBreakpoints = new Map<string, readonly DapDesiredBreakpoint[]>();
   private readonly executionWaiters = new Set<() => void>();
   /** Child sessions HL DAP could not debug during the current launch and not yet reported in a result. */
-  private readonly rejectedChildSessions: DapRejectedChildSession[] = [];
+  private rejectedChildSessions: DapRejectedChildSession[] = [];
   private state: DapState = { kind: "idle" };
   private disposePromise: Promise<void> | undefined;
   /** Whether the Pi session shut this Debug Session down, which ends it for good. */
@@ -636,17 +642,30 @@ export class DapController {
       throw new DapError("state", "launch requires no active Debug Session");
     }
     this.requireOpen();
-    const { adapter, profile, launchArguments, adapterID } = this.resolveLaunch(input);
     const startup = this.beginStartup();
+    try {
+      await this.awaitPreviousCleanup();
+      this.requireOpen();
+      return await this.startSession(input, startup, signal, steerSignal);
+    } finally {
+      this.endStartup(startup);
+    }
+  }
+
+  private async startSession(
+    input: DapLaunchInput,
+    startup: StartupBarrier,
+    signal: AbortSignal | undefined,
+    steerSignal: AbortSignal | undefined,
+  ): Promise<DapResult> {
+    const { adapter, profile, launchArguments, adapterID } = this.resolveLaunch(input);
+    // Late callbacks retain the previous launch's buffers, never the next launch's.
+    this.output = new DapOutputBuffer();
+    this.rejectedChildSessions = [];
     let active: ActiveDapSession | undefined;
     let client: DapConnection | undefined;
     const debuggeeProcesses = new Set<ChildProcessWithoutNullStreams>();
     try {
-      await this.awaitPreviousCleanup();
-      this.requireOpen();
-      this.output.clear();
-      this.rejectedChildSessions.length = 0;
-
       const stderrPath = await this.options.artifacts.getAdapterStderrPath();
       this.requireOpen();
       client = await DapConnection.start({
@@ -674,6 +693,7 @@ export class DapController {
       this.requireOpen();
       const rootTarget = dapTarget(client, undefined, promotionSupported(adapter));
       const startedActive: ActiveDapSession = {
+        rejectedChildSessions: this.rejectedChildSessions,
         adapter,
         adapterID,
         profile,
@@ -729,8 +749,6 @@ export class DapController {
         await this.cleanUpUnstartedSession(debuggeeProcesses, cause, client);
       }
       throw this.startupFailure(cause, active);
-    } finally {
-      this.endStartup(startup);
     }
   }
 
@@ -863,6 +881,8 @@ export class DapController {
   /** Retrieve a page of Stack Frames from the stopped thread. */
   async stack(input: DapStackInput = {}, signal?: AbortSignal): Promise<DapResult> {
     const active = this.requireActivePhase("stopped", "stack");
+    const start = input.start ?? 0;
+    const end = pageEnd(start, input.count ?? 20);
     const stopSequence = active.stopSequence;
     const target = active.focus;
     const threadId =
@@ -873,7 +893,7 @@ export class DapController {
       DapStackTraceBodySchema,
       await target.client.request(
         "stackTrace",
-        { threadId, startFrame: input.start ?? 0, levels: input.count ?? 20 },
+        { threadId, startFrame: 0, levels: end },
         dapRequestOptions(signal),
       ),
       "stackTrace",
@@ -881,7 +901,7 @@ export class DapController {
     this.requireTarget(active, target, stopSequence, "stack");
     return this.result(
       {
-        stackFrames: boundedPage(body.stackFrames, input.start ?? 0, input.count ?? 20),
+        stackFrames: fromPrefix(body.stackFrames, start, end),
         totalFrames: body.totalFrames ?? body.stackFrames.length,
       },
       "inspect",
@@ -892,19 +912,19 @@ export class DapController {
   async variables(input: DapVariablesInput, signal?: AbortSignal): Promise<DapResult> {
     const active = this.requireActivePhase("stopped", "variables");
     const start = input.start ?? 0;
-    const count = input.count ?? 100;
+    const end = pageEnd(start, input.count ?? 100);
     const target = active.focus;
     const stopSequence = active.stopSequence;
     if (input.variablesReference !== undefined) {
-      const body = await this.requestVariables(
+      const variables = await this.requestVariables(
         target,
         input.variablesReference,
         start,
-        count,
+        end,
         signal,
       );
       this.requireTarget(active, target, stopSequence, "variables");
-      return this.result({ variables: boundedPage(body.variables, start, count) }, "inspect");
+      return this.result({ variables }, "inspect");
     }
     const scopes = parseDapBody(
       DapScopesBodySchema,
@@ -916,14 +936,14 @@ export class DapController {
     const variableGroups = await Promise.all(
       scopes.map(async (scope): Promise<DapVariableGroup> => {
         if (scope.expensive) return { scope };
-        const { variables } = await this.requestVariables(
+        const variables = await this.requestVariables(
           target,
           scope.variablesReference,
           start,
-          count,
+          end,
           signal,
         );
-        return { scope, variables: boundedPage(variables, start, count) };
+        return { scope, variables };
       }),
     );
     this.requireTarget(active, target, stopSequence, "variables");
@@ -1349,16 +1369,23 @@ export class DapController {
     }
   }
 
-  private requestVariables(
+  private async requestVariables(
     target: DapTarget,
     variablesReference: number,
     start: number,
-    count: number,
+    end: number,
     signal: AbortSignal | undefined,
-  ): Promise<Static<typeof DapVariablesBodySchema>> {
-    return target.client
-      .request("variables", { variablesReference, start, count }, dapRequestOptions(signal))
-      .then((body) => parseDapBody(DapVariablesBodySchema, body, "variables"));
+  ) {
+    const body = await target.client.request(
+      "variables",
+      { variablesReference, start: 0, count: end },
+      dapRequestOptions(signal),
+    );
+    return fromPrefix(
+      parseDapBody(DapVariablesBodySchema, body, "variables").variables,
+      start,
+      end,
+    );
   }
 
   private requireActivePhase(phase: "running" | "stopped", operation: string): ActiveDapSession {
@@ -1575,7 +1602,7 @@ export class DapController {
     void target.client.detach(alreadyTerminated).then(
       () => {
         active.children.delete(target);
-        if (firstFailure !== undefined) this.recordFailedChildSession(target, firstFailure);
+        if (firstFailure !== undefined) this.recordFailedChildSession(active, target, firstFailure);
       },
       (cause: unknown) =>
         this.handleAdapterFailure(
@@ -1722,10 +1749,11 @@ export class DapController {
     signal: AbortSignal | undefined,
   ): Promise<DapReverseRequestResult> | DapReverseRequestResult {
     if (active.adapter.channels?.sessions !== "promoted") {
-      return this.refuseChildSession(child, "the Debug Adapter declares no Debug targets");
+      return this.refuseChildSession(active, child, "the Debug Adapter declares no Debug targets");
     }
     if (active.adapter.transport.type !== "tcp") {
       return this.refuseChildSession(
+        active,
         child,
         "the Debug Adapter's transport cannot host another session channel",
       );
@@ -1746,18 +1774,26 @@ export class DapController {
   }
 
   /** Name a Child session that failed mid-run once in the next operation result. */
-  private recordFailedChildSession(target: DapTarget, failure: Error): void {
+  private recordFailedChildSession(
+    active: ActiveDapSession,
+    target: DapTarget,
+    failure: Error,
+  ): void {
     const name = target.childSessionName ?? "unnamed";
     const message = `HL DAP stopped debugging child session ${name}: ${failure.message}. Breakpoints in it no longer bind.`;
-    this.rejectedChildSessions.push(
+    active.rejectedChildSessions.push(
       target.childSessionName === undefined ? { message } : { name, message },
     );
   }
 
   /** Refuse a Child session, naming it once in the next operation result. */
-  private refuseChildSession(child: ChildSessionRequest, reason: string): DapReverseRequestResult {
+  private refuseChildSession(
+    active: ActiveDapSession,
+    child: ChildSessionRequest,
+    reason: string,
+  ): DapReverseRequestResult {
     const message = `HL DAP could not debug child session ${child.description}: ${reason}. Breakpoints in it will not bind.`;
-    this.rejectedChildSessions.push(rejectedChildSession(message, child));
+    active.rejectedChildSessions.push(rejectedChildSession(message, child));
     return { success: false, message };
   }
 
@@ -1777,7 +1813,7 @@ export class DapController {
       await this.attachChildSession(active, child);
       return { success: true };
     } catch (cause) {
-      return this.refuseChildSession(child, errorText(cause));
+      return this.refuseChildSession(active, child, errorText(cause));
     }
   }
 
@@ -1944,8 +1980,9 @@ export class DapController {
     });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.output.append(chunk));
-    child.stderr.on("data", (chunk: string) => this.output.append(chunk));
+    const append = this.output.append.bind(this.output);
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
     try {
       await new Promise<void>((resolveSpawn, rejectSpawn) => {
         child.once("spawn", resolveSpawn);

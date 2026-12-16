@@ -65,20 +65,21 @@ export const DapSetBreakpointsParametersSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const DAP_MAX_PAGE_END = 1000;
+
+const PageFields = {
+  start: Type.Optional(Type.Integer({ minimum: 0 })),
+  count: Type.Optional(Type.Integer({ minimum: 1, maximum: DAP_MAX_PAGE_END })),
+};
+
 /** `hl_dap_stack` arguments. */
 export const DapStackParametersSchema = Type.Object(
   {
     thread_id: Type.Optional(DapIdSchema),
-    start: Type.Optional(Type.Integer({ minimum: 0 })),
-    count: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+    ...PageFields,
   },
   { additionalProperties: false },
 );
-
-const VariablesPageFields = {
-  start: Type.Optional(Type.Integer({ minimum: 0 })),
-  count: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
-};
 
 /**
  * Provider-facing `hl_dap_variables` arguments. Strict function-calling providers reject a top-level
@@ -88,16 +89,16 @@ export const DapVariablesParametersSchema = Type.Object(
   {
     frame_id: Type.Optional(DapIdSchema),
     variables_reference: Type.Optional(DapReferenceSchema),
-    ...VariablesPageFields,
+    ...PageFields,
   },
   { additionalProperties: false },
 );
 
 /** Strict `hl_dap_variables` ingress contract: exactly one of `frame_id` or `variables_reference`. */
 export const DapVariablesStrictParametersSchema = Type.Union([
-  Type.Object({ frame_id: DapIdSchema, ...VariablesPageFields }, { additionalProperties: false }),
+  Type.Object({ frame_id: DapIdSchema, ...PageFields }, { additionalProperties: false }),
   Type.Object(
-    { variables_reference: DapReferenceSchema, ...VariablesPageFields },
+    { variables_reference: DapReferenceSchema, ...PageFields },
     { additionalProperties: false },
   ),
 ]);
