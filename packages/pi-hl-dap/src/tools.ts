@@ -99,7 +99,7 @@ export const DAP_TOOL_NAMESPACE = {
     "Desired Breakpoints set with hl_dap_set_breakpoints apply to the active Debug Session and to every later launch.",
     "hl_dap_launch, hl_dap_continue, hl_dap_next, hl_dap_step_in, and hl_dap_step_out wait until the Debuggee stops, exits, the execution timeout passes, or a steer message is queued for this session; after a timeout or such a steer yield the state is running (execution_wait_steered is true for a yield), so use hl_dap_status, hl_dap_pause, or hl_dap_stop.",
     "hl_dap_stack, hl_dap_variables, and hl_dap_evaluate need a stopped Debuggee. Stack Frame ids from hl_dap_stack feed hl_dap_variables and hl_dap_evaluate; a non-zero variables_reference lists child values with hl_dap_variables, and hl_dap_variables with frame_id lists expensive scopes such as Global without expanding them.",
-    "Each successful call drains unread Debuggee output. Text results are limited to 2,000 lines or 50 KB and save the complete result as a Result Spill when storage succeeds; script results carry complete data (a frame's expensive scopes stay unexpanded).",
+    "Status previews pending output. Stack and variables leave it untouched. Other successful calls consume it. Text over 2,000 lines or 50 KB spills to a file when possible; script results keep the requested page.",
     "A call that fails because of the Debug Session state returns the current state with an error field instead of throwing.",
     "With an adapter that declares Debug targets, worker threads and child processes are Child sessions of the same Debug Session. One stop is reported at a time, and hl_dap_stack, hl_dap_variables, hl_dap_evaluate, hl_dap_continue, and the step tools act on the target that stopped; when another target is already stopped, they report its stop at once. hl_dap_pause pauses every target.",
   ].join("\n"),
@@ -433,9 +433,8 @@ const RUNS_DEBUGGEE_CODE: ToolAnnotations = {
   openWorldHint: true,
 };
 const EXECUTION_WAIT =
-  "and wait until the Debuggee stops, exits, the execution timeout passes, or a steer message is queued for this session (then it is still running; check with hl_dap_status or interrupt it with hl_dap_pause).";
-const STATE_FAILURE =
-  "A call the Debug Session state does not allow returns an error result with the current `state` and an `error` message.";
+  "until stop or exit. Timeout or steer leaves it running; use hl_dap_status or hl_dap_pause.";
+const STATE_FAILURE = "Invalid state returns `state` and an `error` message.";
 
 type DapNoParametersOperation = Extract<
   DapToolParameters,
@@ -485,7 +484,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
   return [
     defineTool<typeof DapLaunchParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("launch", "DAP launch"),
-      description: `Start a Debug Session from a Launch Profile ${EXECUTION_WAIT} The profile may be omitted only when exactly one valid Launch Profile exists; program, args, and cwd replace the profile's arguments, and launch_arguments merges adapter launch arguments over the profile's arguments for this launch (program, args, and cwd still win). With an adapter that declares Debug targets, Child sessions (worker threads and child processes, such as a test runner's workers) are debugged too: breakpoints bind in them, and a stop in one names it in child_session. Fails while a Debug Session is active. ${STATE_FAILURE}`,
+      description: `Launch one configured program and wait ${EXECUTION_WAIT} Requires no active session. Omit profile only if exactly one is valid. launch_arguments overlays profile arguments; program, args and cwd take precedence. Supported worker and child stops name child_session. ${STATE_FAILURE}`,
       promptSnippet: "Debug a program through one configured Debug Session",
       exposure: "direct",
       annotations: RUNS_DEBUGGEE_CODE,
@@ -534,21 +533,21 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     createNoParametersTool(
       "next",
       "DAP step over",
-      `Step the stopped Debuggee over the current line ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Step over the current line and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
     createNoParametersTool(
       "step_in",
       "DAP step in",
-      `Step the stopped Debuggee into the call on the current line ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Step into the current call and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
     createNoParametersTool(
       "step_out",
       "DAP step out",
-      `Run the stopped Debuggee until the current function returns ${EXECUTION_WAIT} ${STATE_FAILURE}`,
+      `Step out of the current function and wait ${EXECUTION_WAIT} ${STATE_FAILURE}`,
       RUNS_DEBUGGEE_CODE,
       getRuntime,
     ),
@@ -621,7 +620,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     createNoParametersTool(
       "status",
       "DAP status",
-      "Report the Debug Session state and drain unread Debuggee output without changing the Debuggee.",
+      "Report session state and preview pending output and child failures without consuming them.",
       READ_ONLY,
       getRuntime,
     ),

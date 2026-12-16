@@ -19,6 +19,7 @@ const argumentsSchema = Type.Object({
     Type.Array(Type.Object({ line: Type.Number(), condition: Type.Optional(Type.String()) })),
   ),
   requireBreakpoint: Type.Optional(Type.Boolean()),
+  ignorePaging: Type.Optional(Type.Boolean()),
   outputCategories: Type.Optional(Type.Boolean()),
   startDebuggingChild: Type.Optional(Type.Boolean()),
   stopOnEntry: Type.Optional(Type.Boolean()),
@@ -283,7 +284,7 @@ function stackTrace(request) {
   const start = request.arguments?.startFrame ?? 0;
   const levels = request.arguments?.levels ?? frames.length;
   respond(request, {
-    stackFrames: frames.slice(start, start + levels),
+    stackFrames: launchArguments.ignorePaging ? frames : frames.slice(start, start + levels),
     totalFrames: frames.length,
   });
 }
@@ -311,7 +312,7 @@ function variables(request) {
   const start = request.arguments?.start ?? 0;
   respond(request, {
     variables:
-      initializeArguments.supportsVariablePaging === true
+      initializeArguments.supportsVariablePaging === true && !launchArguments.ignorePaging
         ? all.slice(start, start + (request.arguments?.count ?? all.length))
         : all,
   });

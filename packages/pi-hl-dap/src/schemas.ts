@@ -70,14 +70,14 @@ export const DapStackParametersSchema = Type.Object(
   {
     thread_id: Type.Optional(DapIdSchema),
     start: Type.Optional(Type.Integer({ minimum: 0 })),
-    count: Type.Optional(Type.Integer({ minimum: 1 })),
+    count: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
   },
   { additionalProperties: false },
 );
 
 const VariablesPageFields = {
   start: Type.Optional(Type.Integer({ minimum: 0 })),
-  count: Type.Optional(Type.Integer({ minimum: 1 })),
+  count: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
 };
 
 /**
@@ -431,7 +431,7 @@ const DapOutputBaseFields = {
   termination_reason: Type.Optional(Type.String()),
   output: Type.Optional(
     Type.String({
-      description: "Complete unread Debuggee output this call drained.",
+      description: "Pending Debuggee output returned by this call.",
     }),
   ),
   output_discarded_bytes: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -549,7 +549,7 @@ const DapExecutionOutputSchema = Type.Object(
 
 /**
  * Complete script-facing result of each tool, returned as `structuredContent`. Unlike the bounded
- * Observer UI details, it carries every row, full values, and all drained Debuggee output.
+ * Observer UI details, it carries every row, full values, and the returned Debuggee output.
  */
 export const DapToolOutputSchemas = {
   launch: DapLaunchOutputSchema,

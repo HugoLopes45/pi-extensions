@@ -2085,30 +2085,59 @@ describe("DapController", () => {
     },
   );
 
+  test("bounds overfull adapter pages without guessing a nonzero offset", async () => {
+    const { session } = await createSession({
+      stopOnEntry: true,
+      ignorePaging: true,
+    });
+    try {
+      await session.launch();
+      const stack = await session.stack({ count: 1 });
+      expect(stack.stackFrames?.map(({ id }) => id)).toEqual([10]);
+      const page = await session.variables({ variablesReference: 20, count: 1 });
+      expect(page.variables?.map(({ name }) => name)).toEqual(["answer"]);
+      const frame = await session.variables({ frameId: 10, count: 1 });
+      expect(frame.variableGroups?.[0]?.variables).toHaveLength(1);
+      await expect(session.stack({ start: 1, count: 1 })).rejects.toThrow("offset");
+      await expect(
+        session.variables({ variablesReference: 20, start: 1, count: 1 }),
+      ).rejects.toThrow("offset");
+    } finally {
+      await session.dispose();
+    }
+  });
+
   test("decodes a UTF-8 character that runInTerminal output splits across chunks", async () => {
     const directory = await mkdtemp(join(tmpdir(), "pi-hl-dap-utf8-"));
     temporaryDirectories.push(directory);
-    const donePath = join(directory, "done");
+    const ready = join(directory, "ready");
     const terminal = await createSession({
       stopOnEntry: true,
       runInTerminalArgs: [
         process.execPath,
         "-e",
-        "process.stdout.write(Buffer.from([0xc3])); setTimeout(() => process.stdout.write(Buffer.from([0xa9, 0x0a]), () => require('node:fs').writeFileSync(process.argv[1], 'done')), 50); setInterval(() => {}, 1000)",
-        donePath,
+        `const fs = require("node:fs");
+         const watcher = fs.watch(process.argv[1], (_, name) => {
+           if (name !== "start") return;
+           watcher.close();
+           process.stdout.write(Buffer.from([0xa9, 0x0a]));
+           process.stdin.resume();
+         });
+         process.stdout.write(Buffer.from([0xc3]), () => fs.writeFileSync(process.argv[2], "ready"));`,
+        directory,
+        ready,
       ],
     });
     try {
-      let output = (await terminal.session.launch()).output;
-      await waitFor(async () => {
-        output += terminal.session.status().output;
-        return (await readFile(donePath, "utf8").catch(() => "")) === "done";
-      });
-      await waitFor(() => {
-        output += terminal.session.status().output;
-        return output.includes("\n");
-      });
-      expect(output).toContain("é\n");
+      await terminal.session.launch();
+      await waitFor(async () => (await readFile(ready, "utf8").catch(() => "")) === "ready");
+      await writeFile(join(directory, "start"), "start");
+      await waitFor(() => terminal.session.status().output.includes("é\n"));
+      await terminal.session.stack();
+      await terminal.session.variables({ frameId: 10 });
+      expect(terminal.session.status().output).toContain("é\n");
+      expect((await terminal.session.stop()).output).toContain("é\n");
+      expect(terminal.session.status().output).toBe("");
     } finally {
       await terminal.session.stop();
     }
@@ -2156,7 +2185,10 @@ describe("DapController", () => {
       resolvedPreset("vscode-js-debug"),
     );
     await expect(childSession.session.launch()).rejects.toThrow("startDebugging rejected");
-    // The refusal outlives the failed launch and is reported once, like unread Debuggee output.
+    // Invalid profiles must not discard evidence from the previous launch.
+    await expect(childSession.session.launch({ profile: "missing" })).rejects.toThrow(
+      "unknown Launch Profile",
+    );
     const terminated = childSession.session.status();
     expect(terminated.snapshot.state).toBe("terminated");
     expect(terminated.rejectedChildSessions).toEqual([
@@ -2167,7 +2199,9 @@ describe("DapController", () => {
         message: stringContaining('child session pwa-node "child [1]" (target child-1)'),
       },
     ]);
-    expect(childSession.session.status().rejectedChildSessions).toBeUndefined();
+    expect(childSession.session.status().rejectedChildSessions).toEqual(
+      terminated.rejectedChildSessions,
+    );
   });
 
   test("names a child session it cannot debug in the launch result and keeps the Debug Session usable", async () => {

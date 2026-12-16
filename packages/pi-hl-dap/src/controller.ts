@@ -48,6 +48,14 @@ const VALID_PROFILE_LIST_LIMIT = 10;
 const RUN_IN_TERMINAL_STOPPING_MESSAGE =
   "HL DAP: runInTerminal was refused because the Debug Session is stopping";
 
+function boundedPage<T>(rows: T[], start: number, count: number): T[] {
+  if (rows.length <= count) return rows;
+  // An adapter that ignores count may also have ignored start. Never label guessed rows.
+  if (start !== 0)
+    throw new DapError("protocol", "Adapter exceeded the page size; cannot verify the offset");
+  return rows.slice(0, count);
+}
+
 /** Classified configuration, state, protocol, or Debug Adapter failure. */
 export class DapError extends Error {
   /** Construct a stable Debug Session failure for the Pi tool boundary. */
@@ -246,6 +254,7 @@ interface ActiveDapSession {
   readonly profile: DapLaunchProfile;
   /** Effective launch arguments: the Launch Profile's, merged with this launch's overrides. */
   readonly launchArguments: DapLaunchProfile["arguments"];
+  readonly outputExitReport: DapOutputExitReport | undefined;
   readonly rootClient: DapConnection;
   /** The root channel as a target; the primary target unless the adapter promotes another. */
   readonly rootTarget: DapTarget;
@@ -422,34 +431,21 @@ function rejectedChildSession(
   return rejected;
 }
 
-/** Whether these launch arguments let the adapter's exit report describe the Debuggee's own exit. */
-function outputReportApplies(
-  report: DapOutputExitReport,
-  launchArguments: DapLaunchProfile["arguments"],
-): boolean {
-  const { absentOrIn, notIn } = report.onlyWhenArgument ?? {};
-  return (
-    argumentConditionHolds(launchArguments, absentOrIn, (value, present, values) =>
-      present ? value !== undefined && values.includes(value) : true,
-    ) &&
-    argumentConditionHolds(
-      launchArguments,
-      notIn,
-      (value, _present, values) => value === undefined || !values.includes(value),
-    )
-  );
-}
-
-function argumentConditionHolds(
-  launchArguments: DapLaunchProfile["arguments"],
-  conditions: Readonly<Record<string, readonly string[]>> | undefined,
-  holds: (value: string | undefined, present: boolean, values: readonly string[]) => boolean,
-): boolean {
-  if (conditions === undefined) return true;
-  return Object.entries(conditions).every(([key, values]) => {
-    const value: unknown = launchArguments[key];
-    return holds(typeof value === "string" ? value : undefined, value !== undefined, values);
+function resolveExitReport(
+  report: DapOutputExitReport | undefined,
+  args: DapLaunchProfile["arguments"],
+): DapOutputExitReport | undefined {
+  const conditions = report?.onlyWhenArgument;
+  if (!conditions) return report;
+  const allowed = Object.entries(conditions.absentOrIn ?? {}).every(([key, values]) => {
+    const value = args[key];
+    return value === undefined || (typeof value === "string" && values.includes(value));
   });
+  const excluded = Object.entries(conditions.notIn ?? {}).some(([key, values]) => {
+    const value = args[key];
+    return typeof value === "string" && values.includes(value);
+  });
+  return allowed && !excluded ? report : undefined;
 }
 
 /** The exit code an adapter's own output report states, if this output is one. */
@@ -640,6 +636,7 @@ export class DapController {
       throw new DapError("state", "launch requires no active Debug Session");
     }
     this.requireOpen();
+    const { adapter, profile, launchArguments, adapterID } = this.resolveLaunch(input);
     const startup = this.beginStartup();
     let active: ActiveDapSession | undefined;
     let client: DapConnection | undefined;
@@ -647,10 +644,8 @@ export class DapController {
     try {
       await this.awaitPreviousCleanup();
       this.requireOpen();
-      this.output.drain();
+      this.output.clear();
       this.rejectedChildSessions.length = 0;
-
-      const { adapter, profile, launchArguments, adapterID } = this.resolveLaunch(input);
 
       const stderrPath = await this.options.artifacts.getAdapterStderrPath();
       this.requireOpen();
@@ -683,6 +678,7 @@ export class DapController {
         adapterID,
         profile,
         launchArguments,
+        outputExitReport: resolveExitReport(adapter.outputExitReport, launchArguments),
         rootClient: client,
         rootTarget,
         primary: rootTarget,
@@ -883,10 +879,13 @@ export class DapController {
       "stackTrace",
     );
     this.requireTarget(active, target, stopSequence, "stack");
-    return this.result({
-      stackFrames: body.stackFrames,
-      totalFrames: body.totalFrames ?? body.stackFrames.length,
-    });
+    return this.result(
+      {
+        stackFrames: boundedPage(body.stackFrames, input.start ?? 0, input.count ?? 20),
+        totalFrames: body.totalFrames ?? body.stackFrames.length,
+      },
+      "inspect",
+    );
   }
 
   /** Retrieve paged variables by Stack Frame scopes or child variables reference. */
@@ -905,7 +904,7 @@ export class DapController {
         signal,
       );
       this.requireTarget(active, target, stopSequence, "variables");
-      return this.result({ variables: body.variables });
+      return this.result({ variables: boundedPage(body.variables, start, count) }, "inspect");
     }
     const scopes = parseDapBody(
       DapScopesBodySchema,
@@ -924,11 +923,11 @@ export class DapController {
           count,
           signal,
         );
-        return { scope, variables };
+        return { scope, variables: boundedPage(variables, start, count) };
       }),
     );
     this.requireTarget(active, target, stopSequence, "variables");
-    return this.result({ variableGroups });
+    return this.result({ variableGroups }, "inspect");
   }
 
   /** Evaluate an expression in a chosen or top stopped Stack Frame. */
@@ -970,13 +969,18 @@ export class DapController {
     return this.result({ evaluation });
   }
 
-  /** Return the current lifecycle snapshot and drain currently unread Debuggee output. */
+  /** Preview diagnostics without consuming them. */
   status(): DapResult {
     this.prepareOperation();
-    return this.result({
-      ...this.stopPayload(),
-      ...this.drainRejectedChildSessions(),
-    });
+    return this.result(
+      {
+        ...this.stopPayload(),
+        ...(this.rejectedChildSessions.length > 0
+          ? { rejectedChildSessions: [...this.rejectedChildSessions] }
+          : {}),
+      },
+      "status",
+    );
   }
 
   /** Idempotently stop the active Debug Session and preserve Desired Breakpoints. */
@@ -1471,13 +1475,12 @@ export class DapController {
     if (body.category !== "telemetry") this.output.append(body.output);
     // An adapter-declared exit report stands in for a missing `exited` event on the root channel.
     // The last report wins over an earlier report, but never over the standard `exited` event.
-    const report = active.adapter.outputExitReport;
+    const report = active.outputExitReport;
     if (
       report !== undefined &&
       channel === "root" &&
       active.targetClient !== undefined &&
-      !active.exitedCode &&
-      outputReportApplies(report, active.launchArguments)
+      !active.exitedCode
     ) {
       const exitCode = outputReportExitCode(body, report);
       if (exitCode !== undefined) active.exitCode = exitCode;
@@ -1623,13 +1626,12 @@ export class DapController {
       settle();
     });
     if (!this.isCurrentActive(active) || active.stopping) return;
-    const report = active.adapter.outputExitReport;
+    const report = active.outputExitReport;
     if (
       report !== undefined &&
       active.rootTerminated &&
       active.exitCode === undefined &&
-      !active.exitedCode &&
-      outputReportApplies(report, active.launchArguments)
+      !active.exitedCode
     ) {
       active.exitCode = report.cleanExitCode;
     }
@@ -2177,12 +2179,14 @@ export class DapController {
       DapResult,
       "snapshot" | "output" | "discardedOutputBytes" | "desiredBreakpoints"
     > = {},
+    mode: "consume" | "inspect" | "status" = "consume",
   ): DapResult {
-    const output = this.output.drain();
+    const output =
+      mode === "consume" ? this.output.drain() : mode === "status" ? this.output.peek() : undefined;
     return {
       snapshot: this.snapshot(),
-      output: output.text,
-      discardedOutputBytes: output.discardedBytes,
+      output: output?.text ?? "",
+      discardedOutputBytes: output?.discardedBytes ?? 0,
       desiredBreakpoints: [...this.desiredBreakpoints]
         .toSorted(([left], [right]) => left.localeCompare(right))
         .map(([filePath, breakpoints]) => ({ filePath, breakpoints })),
