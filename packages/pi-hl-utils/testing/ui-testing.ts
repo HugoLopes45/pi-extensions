@@ -1,4 +1,8 @@
-import { CustomMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
+import {
+  CustomMessageComponent,
+  type KeybindingHints,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 
 import type { UiTheme } from "../src/ui.js";
@@ -21,15 +25,9 @@ export function liveTheme(): Theme {
   return live;
 }
 
-/** Pi 1.5's `KeybindingHints`, declared here because Pi 1.0.3 does not export the type. */
-interface KeybindingHints {
-  keyText(keybinding: string): string;
-  keyHint(keybinding: string, description: string): string;
-}
-
 /**
  * Stand-in for the `keyText`/`keyHint` Pi injects into tool render contexts and message and entry
- * renderer options since Pi 1.5. It names the keybinding id instead of the user's keys, so a render
+ * renderer options. It names the keybinding id instead of the user's keys, so a render
  * test shows which binding a hint refers to: `keyText("app.tools.expand")` is `app.tools.expand`.
  */
 export const keybindingHints: KeybindingHints = {

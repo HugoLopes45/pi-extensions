@@ -7,6 +7,7 @@ import {
   type Theme,
   type ToolAnnotations,
   type ToolDefinition,
+  type ToolNamespace,
   type ToolRenderResultOptions,
   type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
@@ -83,13 +84,7 @@ export interface DapToolObserver {
   onToolFailure(parameters: DapToolParameters, error: Error): void;
 }
 
-/**
- * Namespace shared by every DAP tool; codemode lists the tools under it. `instructions` exists only
- * in Pi 1.0.0's `ToolNamespace`: there, codemode's `describeNamespace()` returns it and `tool_search`
- * ranks with it. The object is deliberately untyped so it also type-checks against 0.99.0, whose
- * `ToolNamespace` lacks the field and would reject it as an excess property in a typed literal.
- */
-export const DAP_TOOL_NAMESPACE = {
+export const DAP_TOOL_NAMESPACE: ToolNamespace = {
   name: "hl_dap",
   description:
     "Debug one program through one configured Debug Session (Debug Adapter Protocol): breakpoints, execution control, and stopped-state inspection.",
