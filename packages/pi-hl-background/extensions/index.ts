@@ -6,7 +6,7 @@ import {
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { errorCode } from "pi-hl-utils/errors";
+import { errorCode, errorText } from "pi-hl-utils/errors";
 import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
 import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
 import { registerSteering, subscribeSteering, hasSteering } from "pi-hl-utils/steering";
@@ -155,15 +155,18 @@ export default function background(pi: ExtensionAPI) {
       const id = jobs.push(undefined);
       try {
         if (!Value.Check(savedJob, data) || !owned(data.dir, session)) continue;
-        observer.track(data.dir, id, true, data.label);
         jobs[id - 1] = data;
-      } catch {
-        ctx.ui.notify(
-          "Background #" + id + " unavailable. Check command effects before retrying.",
-          "warning",
-        );
+        observer.track(data.dir, id, true, data.label);
+      } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+          jobs[id - 1] = undefined;
+          observer.unavailable(id, "output unavailable. Check command effects before retrying");
+        } else {
+          observer.unavailable(id, errorText(error));
+        }
       }
     }
+    observer.finishRestore();
     return observer;
   }
   pi.on("session_start", (_event, ctx) => {
@@ -255,18 +258,29 @@ export default function background(pi: ExtensionAPI) {
     });
     pi.registerTool(acceptNullForOptionalArguments(wrapper));
   });
+  function readStatus(dir: string, id: number) {
+    try {
+      const state = status(dir);
+      const problem = observer?.problem(id);
+      const text =
+        state === "running" && problem ? state + " · monitoring lost: " + problem : state;
+      return { state, text };
+    } catch (error) {
+      return { state: undefined, text: "unavailable: " + errorText(error) };
+    }
+  }
   function list() {
     return jobs.map(
       (job, i) =>
         "#" +
         (i + 1) +
         " " +
-        (job ? status(job.dir) : "unavailable") +
+        (job ? readStatus(job.dir, i + 1).text : "unavailable") +
         (job?.label ? " · " + job.label : ""),
     );
   }
-  function details(dir: string, id?: number) {
-    const result = status(dir);
+  function details(dir: string, id: number, reader: "user" | "agent") {
+    const { state, text: result } = readStatus(dir, id);
     let output: string;
     try {
       output = tail(dir);
@@ -274,7 +288,7 @@ export default function background(pi: ExtensionAPI) {
       if (errorCode(error) !== "ENOENT") throw error;
       return result + " (output unavailable)";
     }
-    if (id && result !== "running") observer?.seen(dir, id);
+    if (reader === "agent" && state && state !== "running") observer?.seen(dir, id);
     return result + " " + dir + "/output\n" + output;
   }
   function remove(dir: string, index: number, ctx: ExtensionContext) {
@@ -290,6 +304,10 @@ export default function background(pi: ExtensionAPI) {
       await showJobs(ctx);
     },
   });
+  function chooseAction(ctx: ExtensionContext, selected: string, state: string | undefined) {
+    if (!state) return "Show output";
+    return ctx.ui.select(selected, ["Show output", state === "running" ? "Stop" : "Remove"]);
+  }
   async function showJobs(ctx: ExtensionContext) {
     const rows = list();
     if (!rows.length) {
@@ -302,11 +320,9 @@ export default function background(pi: ExtensionAPI) {
     const job = jobs[index];
     if (!job) return;
     const { dir } = job;
-    const action = await ctx.ui.select(selected, [
-      "Show output",
-      status(dir) === "running" ? "Stop" : "Remove",
-    ]);
-    if (action === "Show output") ctx.ui.notify(details(dir));
+    const { state } = readStatus(dir, index + 1);
+    const action = await chooseAction(ctx, selected, state);
+    if (action === "Show output") ctx.ui.notify(details(dir, index + 1, "user"));
     if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
     if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
       remove(dir, index, ctx);
@@ -321,12 +337,12 @@ export default function background(pi: ExtensionAPI) {
       stop: Type.Optional(Type.Boolean()),
     }),
     execute(_id, { id, stop: cancel }) {
+      if (!id && !cancel)
+        return Promise.resolve(message(list().join("\n") || "No background jobs"));
       const dir = id ? jobs[id - 1]?.dir : undefined;
-      if (!dir && (id || cancel))
-        throw new Error("Unknown background job. List jobs before selecting an id.");
-      if (dir && cancel) stop(dir);
-      const text = dir ? details(dir, id) : list().join("\n") || "No background jobs";
-      return Promise.resolve(message(text));
+      if (!dir || !id) throw new Error("Unknown background job. List jobs before selecting an id.");
+      if (cancel) stop(dir);
+      return Promise.resolve(message(details(dir, id, "agent")));
     },
   });
   pi.registerTool(acceptNullForOptionalArguments(tool));

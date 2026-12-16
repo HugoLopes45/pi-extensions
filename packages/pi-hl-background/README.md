@@ -40,7 +40,7 @@ The extension uses Pi's Bash tool definition and keeps the `bash` tool name for 
 
 A priority message (steer) moves pending direct Bash calls to the background so Pi can act on the message. A follow-up waits. With `background: true`, Bash waits up to 150 ms for an immediate result before returning a job number. The handoff includes recent output, a log path and a reason: requested, threshold, shortcut or steer. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
 
-Pi groups nearby completions and skips notifications for stopped jobs or final results the agent has already inspected. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
+Pi sends grouped results to the agent without printing them in chat. You get one alert per batch for failures or uncertain results, and one summary for unreported results on resume. Check individual outputs with `/bg`. Stopped jobs and final results the agent inspected before notification are skipped. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
 
 ## Settings
 
