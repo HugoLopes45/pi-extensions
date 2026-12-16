@@ -119,6 +119,7 @@ const staticPullModes = new Set<string | undefined>([
   "pull-incomplete-sibling",
   "pull-truncated-sibling",
   "pull-static",
+  "pull-withdrawn",
   "pull-and-push",
   "pull-duplicate",
   "pull-error",
@@ -745,6 +746,7 @@ const versionedModes = new Set<string | undefined>([
   "push-on-change",
   "push-disk-race",
   "string-code",
+  "pull-withdrawn",
   "pull-and-push",
   "pull-duplicate",
   "pull-error",
@@ -754,6 +756,7 @@ const reportedCodes = new Map<string | undefined, number | string>([
   ["versioned", 2322],
   ["encoded-uri", 2322],
   ["string-code", "reportMissingImports"],
+  ["pull-withdrawn", 2322],
   ["pull-and-push", 2322],
   ["pull-duplicate", 2322],
   ["pull-error", 2322],
@@ -1127,9 +1130,19 @@ connection.onRequest("textDocument/diagnostic", (params: unknown): object => {
     if (params.textDocument.uri.endsWith("/caller.ts")) log("checking caller");
     return { kind: "full", items: callerFindings(params.textDocument.uri) };
   }
-  return pullReport();
+  return pullReport(params.textDocument.uri);
 });
-function pullReport() {
+function pullReport(uri: string) {
+  if (mode === "pull-withdrawn") {
+    // Queue the replacement after the pull response, for the same document version.
+    setImmediate(() => {
+      void connection.sendNotification("textDocument/publishDiagnostics", {
+        uri,
+        version: openVersions.get(uri),
+        diagnostics: [],
+      });
+    });
+  }
   pulls += 1;
   log("pull");
   if (mode === "pull-error") throw new rpc.ResponseError(-32603, "pull failed");

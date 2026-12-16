@@ -414,17 +414,12 @@ function retainUnopened(
     );
 }
 
-// A pull answers for this document version; a push already settled for it joins the answer.
-// A failed pull leaves the answer to the push path.
-async function pulledObservation(
-  client: LanguageServer,
-  document: Document,
-  signal: AbortSignal,
+// Only merge the latest settled publication: a later push may withdraw an earlier error.
+function withPublication(
+  pulled: Observation,
   state: Instance["state"],
-): Promise<Observation | undefined> {
-  const answer = await pullReport(client, document, signal);
-  if (!answer) return undefined;
-  const pulled = pullResult(answer.report);
+  document: Document,
+): Observation {
   const known = knownObservation(state, document);
   return known ? unionObservation(pulled, known) : pulled;
 }
@@ -483,9 +478,13 @@ async function provisionalPull(
   const refreshed = Promise.withResolvers<true>();
   const stop = client.onDiagnosticRefresh(() => refreshed.resolve(true));
   try {
-    const first = await pulledObservation(client, document, signal, state);
+    const answer = await pullReport(client, document, signal);
+    const first = answer && pullResult(answer.report);
     // An empty or absent pull does not settle while server work-done progress is open; it repeats once that ends.
-    if (client.busy && (first === undefined || first.diagnostics.length === 0)) {
+    if (
+      client.busy &&
+      (!first || withPublication(first, state, document).diagnostics.length === 0)
+    ) {
       if (!(await client.awaitIdle(AbortSignal.any([signal, progress]))))
         return busyAnswer(state, document);
       return await provisionalPull(client, document, signal, progress, state);
@@ -495,8 +494,7 @@ async function provisionalPull(
     if (outcome === "busy") return busyAnswer(state, document);
     // A pull after a refresh is provisional too: servers refresh while they still load.
     if (outcome === "refreshed") return provisionalPull(client, document, signal, progress, state);
-    const known = knownObservation(state, document);
-    return known ? unionObservation(first, known) : first;
+    return withPublication(first, state, document);
   } finally {
     stop();
   }
