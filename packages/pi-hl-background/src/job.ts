@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
   lstatSync,
   fstatSync,
@@ -194,13 +195,29 @@ export function clean(dir: string) {
 }
 
 function workerPid(dir: string) {
-  const record = join(dir, "worker");
-  const info = lstatSync(record, { throwIfNoEntry: false });
-  if (!info?.isFile() || info.size > 10) return;
-  const raw = readFileSync(record, "utf8");
-  if (!/^[1-9]\d*$/.test(raw)) return;
-  const pid = Number(raw);
-  return pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+  let fd: number;
+  try {
+    fd = openSync(
+      join(dir, "worker"),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "EACCES", "ENXIO"].includes(errorCode(error) ?? "")) return;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > 10) return;
+    const bytes = Buffer.alloc(11);
+    const count = readSync(fd, bytes);
+    if (count !== info.size) return;
+    const raw = bytes.toString("utf8", 0, count);
+    if (!/^[1-9]\d*$/.test(raw)) return;
+    const pid = Number(raw);
+    return pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // Only a missing process proves loss. Legacy jobs and inaccessible or reused PIDs stay unconfirmed.
