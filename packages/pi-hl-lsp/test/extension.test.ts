@@ -40,6 +40,7 @@ interface SessionOptions {
   projectSettings?: (spawnLog: string) => unknown;
   // Runs the session from a symlink to the project, as on macOS where /tmp links to /private/tmp.
   linkedCwd?: boolean;
+  python?: boolean;
 }
 
 async function linkedDirectory() {
@@ -74,7 +75,9 @@ async function session(enabled: boolean, mode = "normal", options: SessionOption
         enabled,
         allowProjectExecution: options.allowProjectExecution ?? true,
         timeoutMs: options.timeoutMs ?? 5000,
-        servers: { typescript: typescriptServer(mode, spawnLog) },
+        servers: {
+          [options.python ? "python" : "typescript"]: typescriptServer(mode, spawnLog),
+        },
         ...(options.formatOnWrite === undefined ? {} : { formatOnWrite: options.formatOnWrite }),
       },
     }),
@@ -1822,6 +1825,92 @@ it("keeps checking callers after the server suppressed a repeated empty report",
   });
   expect(editOutput(second)).toContain("1 new error in caller.ts");
   expect(editOutput(second)).toContain("server reported nothing");
+});
+
+it("prioritizes a changed function body even when its name line is unchanged", async () => {
+  const state = await session(true, "caller-body", { native: true });
+  const tail = Array.from({ length: 10 }, (_, i) => `const item${i} = 1;`).join("\n");
+  const oldText = "const compute = () => {\n  const value = 1; return value;\n};\n" + tail;
+  await writeFile(join(state.cwd, "index.ts"), oldText + "\n");
+  await writeFile(join(state.cwd, "caller.ts"), "compute();\n");
+  const output = editOutput(
+    await tool(state, "edit", {
+      path: "index.ts",
+      edits: [{ oldText, newText: oldText.replaceAll("= 1", "= 'text'") }],
+    }),
+  );
+  expect(output).toContain("1 new error in caller.ts");
+});
+
+it("spends the reference budget on the edited declaration rather than unchanged edit context", async () => {
+  const state = await session(true, "caller-context", { native: true });
+  const context = Array.from({ length: 12 }, (_, i) => `const item${i} = ${i};\n`).join("");
+  const oldText = context + "const value = 1;";
+  await writeFile(join(state.cwd, "index.ts"), oldText + "\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
+  const output = editOutput(
+    await tool(state, "edit", {
+      path: "index.ts",
+      edits: [{ oldText, newText: context + "const value = 2;" }],
+    }),
+  );
+  expect(output).toContain("1 new error in caller.ts");
+  expect(output).toContain("references omitted for 3 more symbols");
+});
+
+it.each([
+  ["caller-push", "const value = 1;\n// note"],
+  ["caller-marker", "// note\nconst value = 1;"],
+])("checks declarations around an edited module marker (%s)", async (mode, oldText) => {
+  const state = await session(true, mode, { native: true });
+  await writeFile(join(state.cwd, "index.ts"), oldText + "\n");
+  await writeFile(join(state.cwd, "caller.ts"), "value;\n");
+  const output = editOutput(
+    await tool(state, "edit", {
+      path: "index.ts",
+      edits: [{ oldText, newText: oldText.replace("// note", "export {};") }],
+    }),
+  );
+  expect(output).toContain("1 new error in caller.ts");
+});
+
+it.each(["export {};", "// note\u2028export {};"])(
+  "checks shifted globals when a write changes a script to a module (%s)",
+  async (prefix) => {
+    const state = await session(true, "caller-push", { native: true });
+    await writeFile(join(state.cwd, "caller.ts"), "value;\n");
+    const output = editOutput(
+      await tool(state, "write", {
+        path: "index.ts",
+        content: `${prefix}\nconst value = 1;\n`,
+      }),
+    );
+    expect(output).toContain("1 new error in caller.ts");
+  },
+);
+
+it("checks callers when a write changes the Python encoding", async () => {
+  const state = await session(true, "caller-push", {
+    native: true,
+    python: true,
+  });
+  await writeFile(join(state.cwd, "pyproject.toml"), "");
+  await writeFile(join(state.cwd, "index.py"), "value = 'é'\n");
+  await tool(state, "write", {
+    path: "index.py",
+    content: "# coding=latin-1\nvalue = 'é'\n",
+  });
+  expect(await readFile(state.spawnLog, "utf8")).toContain("references");
+});
+
+it("does not spend reference requests on declarations shifted by a header", async () => {
+  const state = await session(true, "caller-push", { native: true });
+  const result = await tool(state, "write", {
+    path: "index.ts",
+    content: "// note\nconst value = 1;\n",
+  });
+  expect(editOutput(result)).not.toContain("caller checks incomplete");
+  expect(await readFile(state.spawnLog, "utf8")).not.toContain("references");
 });
 
 it.each(["caller-push", "caller-pull", "caller-batched"])(

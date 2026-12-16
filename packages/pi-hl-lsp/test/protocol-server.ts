@@ -246,22 +246,25 @@ function callerFindings(uri: string) {
   if (mode === "caller-pull" && !changedSource) return [];
   if (!uri.endsWith("/caller.ts") && !uri.endsWith("/more7.ts")) return [];
   const source = readFileSync(new URL("index.ts", uri), "utf8");
-  return source.includes("value = 1") ? [] : [finding(2554)];
+  return source.includes("value = 1") && !source.includes("export {};") ? [] : [finding(2554)];
 }
 connection.onRequest("textDocument/documentSymbol", () =>
-  mode === "caller-large"
-    ? Array.from({ length: 201 }, () => ({
+  mode === "caller-large" || mode === "caller-context" || mode === "caller-body"
+    ? Array.from({ length: mode === "caller-large" ? 201 : 13 }, (_, line) => ({
         name: "x",
         kind: 14,
-        range: span(0, 6),
-        selectionRange: span(0, 6),
-      }))
+        range:
+          mode === "caller-body" && line === 0
+            ? { start: span(0, 6).start, end: span(2, 6).end }
+            : span(line, 6),
+        selectionRange: span(line, 6),
+      })).filter((_, line) => mode !== "caller-body" || line === 0 || line >= 3)
     : [
         {
           name: "value",
           kind: 12,
-          range: span(0, 6),
-          selectionRange: span(0, 6),
+          range: span(mode === "caller-marker" ? 1 : 0, 6),
+          selectionRange: span(mode === "caller-marker" ? 1 : 0, 6),
           children: [
             {
               name: "n",
@@ -273,15 +276,18 @@ connection.onRequest("textDocument/documentSymbol", () =>
         },
       ],
 );
+const targetLine = mode === "caller-context" ? 12 : mode === "caller-body" ? 0 : undefined;
 const childReferences = Promise.withResolvers<void>();
 connection.onRequest("textDocument/references", async (params: unknown) => {
-  if (Value.Check(textDocumentPosition, params) && params.position.character === 12) {
+  if (!Value.Check(textDocumentPosition, params)) throw new Error("Invalid reference request");
+  if (params.position.character === 12) {
     childReferences.resolve();
     return [];
   }
+  if (mode === "caller-push") log("references");
+  if (targetLine !== undefined && params.position.line !== targetLine) return [];
   if (mode === "caller-batched") await childReferences.promise;
-  if (!Value.Check(textDocumentPosition, params) || params.position.character !== 6)
-    throw new Error("Wrong reference position");
+  if (params.position.character !== 6) throw new Error("Wrong reference position");
   return [
     "caller.ts",
     "caller.ts",
@@ -715,6 +721,9 @@ function reportedFindings(value: unknown): object[] {
 const versionedModes = new Set<string | undefined>([
   "caller-push",
   "caller-silent-change",
+  "caller-context",
+  "caller-body",
+  "caller-marker",
   "caller-batched",
   "caller-large",
   "versioned",
