@@ -138,6 +138,109 @@ it("gives the model only open work after compaction even if the summary omits it
   expect(next).not.toContain("Finished step");
 });
 
+async function compactWithStalePlan({ session, faux }: Awaited<ReturnType<typeof start>>) {
+  faux.setResponses([
+    fauxAssistantMessage("log ".repeat(1000)),
+    fauxAssistantMessage("Task 1 is active: Check migrations."),
+    fauxAssistantMessage("Reviewed."),
+  ]);
+  await session.prompt("Review logs");
+  const result = await session.compact();
+  expect(result.summary).toContain("Task 1 is active: Check migrations.");
+  const branch = session.sessionManager.getBranch();
+  const compacted = branch.findLastIndex((entry) => entry.type === "compaction");
+  expect(compacted).toBeGreaterThanOrEqual(0);
+  const note = branch
+    .slice(compacted + 1)
+    .find((entry) => entry.type === "custom_message" && entry.customType === "hl-todo");
+  return note?.type === "custom_message" ? note.content : undefined;
+}
+
+it("keeps the first snapshot intact and corrects stale task status after another compaction", async () => {
+  const runtime = await start();
+  const { call, session } = runtime;
+  await call({
+    action: "add",
+    tasks: ["Check migrations", "Review output", "Report"],
+  });
+  await call({ action: "rename", id: 1, title: "Check schema" });
+  const snapshot = await compactWithStalePlan(runtime);
+  expect(snapshot).toContain("1 active: Check schema");
+  expect(snapshot).toContain("2 pending: Review output");
+  expect(snapshot).toContain("todo list");
+  expect(snapshot).not.toContain("Otherwise continue task 1");
+  expect(snapshot).toContain("at compaction");
+  expect(snapshot).toContain("Later updates take precedence");
+  expect(await call({ action: "list" })).toContain("3 pending: Report");
+  await call({ action: "done", id: 1 });
+  await session.prompt("/todo done 2");
+  expect(await call({ action: "list" })).toBe("3 active: Report");
+  expect(session.messages.some((m) => m.role === "custom" && m.content === snapshot)).toBe(true);
+  await call({ action: "cancel", id: 3 });
+  expect(await compactWithStalePlan(runtime)).toContain("No open tasks");
+});
+
+it("keeps blocked and failed tasks open until cancelled, even without an active task", async () => {
+  const runtime = await start();
+  const { call } = runtime;
+  await call({ action: "add", tasks: ["Build", "Test", "Report"] });
+  await call({ action: "block", id: 1, reason: "Missing fixture" });
+  await call({ action: "fail", id: 2, reason: "Timeout" });
+  await call({ action: "cancel", id: 3 });
+  const snapshot = await compactWithStalePlan(runtime);
+  expect(snapshot).toContain("1 blocked: Build (Missing fixture)");
+  expect(snapshot).toContain("2 failed: Test (Timeout)");
+  expect(snapshot).not.toContain("No open tasks");
+  expect(snapshot).not.toContain('"done"');
+  await call({ action: "cancel", id: 1 });
+  await call({ action: "cancel", id: 2 });
+  expect(await compactWithStalePlan(runtime)).toContain(
+    "No open tasks. Task status is not proof of delivery.",
+  );
+});
+
+it("warns the model when a journal becomes invalid after a closed snapshot", async () => {
+  const runtime = await start();
+  const { call, session, faux } = runtime;
+  await call({ action: "add", tasks: ["Review"] });
+  await call({ action: "cancel", id: 1 });
+  expect(await compactWithStalePlan(runtime)).toContain("No open tasks");
+  const clean = session.sessionManager.getLeafId();
+  if (!clean) throw new Error("Missing snapshot");
+  session.sessionManager.appendCustomEntry("hl-todo", [{ id: 1, status: "unknown" }]);
+  await session.reload();
+  async function request() {
+    let payload = "";
+    faux.setResponses([
+      (context) => {
+        payload = JSON.stringify(context.messages);
+        return fauxAssistantMessage("Received.");
+      },
+    ]);
+    await session.prompt("Continue");
+    return payload;
+  }
+  const invalid = await request();
+  expect(invalid).toContain("No open tasks");
+  expect(invalid).toContain("invalid journal");
+  expect(invalid).toContain("Current Todo status is unknown");
+  expect(JSON.stringify(session.messages)).not.toContain("Current Todo status is unknown");
+  await session.navigateTree(clean);
+  const restored = await request();
+  expect(restored).toContain("Continue");
+  expect(restored).not.toContain("Current Todo status is unknown");
+  expect(await call({ action: "list", history: true })).toBe("1 cancelled: Review");
+});
+
+it("does not report a closed plan for an absent or invalid journal", async () => {
+  const runtime = await start();
+  expect(await compactWithStalePlan(runtime)).toBeUndefined();
+  runtime.session.sessionManager.appendCustomEntry("hl-todo", [{ id: 1, status: "unknown" }]);
+  await runtime.session.reload();
+  expect(await runtime.call({ action: "list" })).toContain("Invalid todo journal");
+  expect(await compactWithStalePlan(runtime)).toBeUndefined();
+});
+
 it("shows a blocker with a reason, then resumes the same task", async () => {
   const { call } = await start();
   await call({ action: "add", tasks: ["Test import"] });

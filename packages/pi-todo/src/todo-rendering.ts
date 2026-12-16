@@ -50,11 +50,15 @@ export function page(tasks: Task[], offset = 0, history = false) {
 }
 
 export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
+  if (!tasks.size) return;
   const open = openTasks(tasks);
   const [active, next] = open;
-  let text = open.slice(0, 2).map(line).join("\n");
+  let text =
+    "Todo at compaction overrides task status in the summary. Later updates take precedence.\n";
+  text +=
+    open.slice(0, 2).map(line).join("\n") || "No open tasks. Task status is not proof of delivery.";
   if (active?.status === "active" && next?.status === "pending") {
-    text += `\nIf task ${active.id} is verified, pair todo {"action":"done","id":${active.id}} with the first real work tool for task ${next.id}. It activates automatically; no start call. Otherwise continue task ${active.id}.`;
+    text += `\nExample after verification: todo {"action":"done","id":${active.id}}. The next task starts automatically.`;
   }
   return open.length > 2
     ? `${text}\n+${open.length - 2}: use todo list for current open work.`

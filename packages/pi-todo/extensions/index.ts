@@ -155,6 +155,16 @@ export default function todo(pi: ExtensionAPI) {
         event.messages[index] = { ...message, details: rest };
       }
     }
+    if (!valid) {
+      event.messages.push({
+        role: "custom",
+        customType: "hl-todo-invalid",
+        content:
+          "Current Todo status is unknown: invalid journal. Do not rely on earlier Todo snapshots for current status.",
+        display: false,
+        timestamp: Date.now(),
+      });
+    }
     return { messages: event.messages };
   });
   pi.on("tool_result", (event) => {
