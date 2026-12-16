@@ -125,8 +125,8 @@ function usageLines(
   usageError: string | undefined,
   now: number,
 ): string[] {
-  if (usageError) return [`Usage: unavailable (${usageError})`];
-  if (!limits) return ["Usage: shown after the next request"];
+  const unavailable = usageError ? [`Usage: unavailable (${usageError})`] : [];
+  if (!limits) return usageError ? unavailable : ["Usage: shown after the next request"];
   const windows = limits.windows.map(
     (window) =>
       `${WINDOW_LABELS[window.name]}: ${Math.round(window.utilization * 100)}%${resetSuffix(window.resetsAt, now)}`,
@@ -134,12 +134,15 @@ function usageLines(
   const billing = limits.exhausted
     ? exhaustedMessage(limits, now)
     : limits.extraUsage && "Requests are billed as extra usage, per token.";
-  if (!billing) return windows;
-  return [billing, ...(billedWithRoom(limits) ? [EXTRA_USAGE_CAUSE] : []), ...windows];
+  const usage = [...windows, ...unavailable];
+  if (!billing) return usage;
+  const notice =
+    usageError && limits.resetsAt === undefined ? `Last observed: ${billing}` : billing;
+  return [notice, ...(billedWithRoom(limits) ? [EXTRA_USAGE_CAUSE] : []), ...usage];
 }
 
 function reportLevel(input: StatusInput, now: number): Report["level"] {
-  if (input.usageError) return "warning";
+  if (input.usageError) return input.limits?.exhausted ? "error" : "warning";
   if (!input.limits) return "info";
   const { level } = footer(input.limits, now, { warnAt: input.warnAt });
   return level === "success" ? "info" : level;

@@ -363,6 +363,57 @@ describe("inside Pi", () => {
     expect(messageRequests(sent)).toHaveLength(9);
   });
 
+  it.each([true, false])(
+    "reports only unexpired exhaustion when usage fails (expired: %s)",
+    async (expired) => {
+      const ui: BoundUi = { notices: [], menus: [] };
+      const limited = rateLimited({
+        "anthropic-ratelimit-unified-status": "rejected",
+        "anthropic-ratelimit-unified-representative-claim": "five_hour",
+        "anthropic-ratelimit-unified-reset": String(
+          Math.floor(Date.now() / 1000) + (expired ? -60 : 60),
+        ),
+      });
+      await runPrompt(
+        (url) =>
+          url.endsWith("/api/oauth/usage") ? new Response(null, { status: 503 }) : limited(),
+        ["Reply with OK", "/claude-pro status"],
+        [],
+        {},
+        ui,
+      );
+      const report = ui.notices.at(-1);
+      expect(report).toContain("Usage: unavailable");
+      expect(report?.includes("Claude 5-hour limit reached")).toBe(!expired);
+    },
+  );
+
+  it("keeps the weekly window after the five-hour refusal expires offline", async () => {
+    const ui: BoundUi = { notices: [], menus: [] };
+    const now = Math.floor(Date.now() / 1000);
+    const limited = rateLimited({
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-representative-claim": "five_hour",
+      "anthropic-ratelimit-unified-reset": String(now - 60),
+      "anthropic-ratelimit-unified-5h-utilization": "1",
+      "anthropic-ratelimit-unified-5h-reset": String(now - 60),
+      "anthropic-ratelimit-unified-7d-utilization": "0.37",
+      "anthropic-ratelimit-unified-7d-reset": String(now + 600),
+    });
+    await runPrompt(
+      (url) => (url.endsWith("/api/oauth/usage") ? new Response(null, { status: 503 }) : limited()),
+      ["Reply with OK", "/claude-pro status"],
+      [],
+      {},
+      ui,
+    );
+    const report = ui.notices.at(-1);
+    expect(report).toContain("37%");
+    expect(report).not.toContain("100%");
+    expect(report).not.toContain("limit reached");
+    expect(report).toContain("Usage: unavailable");
+  });
+
   it("explains an exhausted subscription instead of retrying", async () => {
     const { sent, text } = await runPrompt(
       rateLimited({

@@ -205,6 +205,36 @@ describe("status report", () => {
     expect(spent.text).toContain("Claude 5-hour limit reached · resets 17:05");
   });
 
+  it("preserves extra billing when the usage lookup fails", () => {
+    const report = statusReport({
+      ...base,
+      kind: "subscription",
+      usageError: "not available behind a proxy",
+      limits: { exhausted: false, extraUsage: true, windows: [] },
+    });
+    expect(report.level).toBe("warning");
+    expect(report.text).toContain("Requests are billed as extra usage, per token.");
+    expect(report.text).toContain("Usage: unavailable (not available behind a proxy)");
+  });
+
+  it("keeps exhaustion at error severity when the usage lookup fails", () => {
+    const report = statusReport({
+      ...base,
+      kind: "subscription",
+      usageError: "offline",
+      limits: {
+        exhausted: true,
+        extraUsage: false,
+        claim: "overage",
+        windows: [],
+      },
+    });
+    expect(report.level).toBe("error");
+    expect(report.text).toContain("Claude extra usage limit reached");
+    expect(report.text).toContain("Last observed: Claude extra usage limit reached");
+    expect(report.text).toContain("Usage: unavailable (offline)");
+  });
+
   it("says when extra usage pays for requests", () => {
     const report = statusReport({
       ...base,
