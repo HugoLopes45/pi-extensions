@@ -106,6 +106,7 @@ export function replay(tasks: Map<number, Task>) {
 }
 
 function validChange(prior: Task | undefined, task: Task) {
+  if (!prior && task.status !== "active" && task.status !== "pending") return false;
   if (prior && !isOpen(prior)) return false;
   const needsReason = task.status === "blocked" || task.status === "failed";
   return needsReason === (task.reason !== undefined);

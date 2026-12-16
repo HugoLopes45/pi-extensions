@@ -665,6 +665,7 @@ it.each([
   ],
   ["malformed", [{ id: 1, title: "Overwrite", status: "unknown" }]],
   ["missing predecessor", [{ id: 3, title: "Orphan", status: "pending" }]],
+  ["completed on creation", [{ id: 2, title: "Never added", status: "done" }]],
 ])("prevents writes to a %s journal and recovers on a clean branch", async (_, data) => {
   const { session, call } = await start();
   await call({ action: "add", tasks: ["Original"] });
