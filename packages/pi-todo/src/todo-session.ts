@@ -47,7 +47,7 @@ const editSchema = Type.Object(
 );
 export const parameters = Type.Object({
   action: Type.Enum(
-    ["add", "list", "start", "block", "fail", "done", "rename", "cancel", "update"],
+    ["init", "add", "list", "start", "block", "fail", "done", "rename", "cancel", "update"],
     {
       type: "string",
     },
@@ -55,7 +55,7 @@ export const parameters = Type.Object({
   phase: Type.Optional(titleSchema),
   reason: editFields.reason,
   updates: Type.Optional(Type.Array(editSchema, batchLimits)),
-  tasks: Type.Optional(Type.Array(titleSchema, batchLimits)),
+  tasks: Type.Optional(Type.Array(titleSchema, { maxItems: batchLimits.maxItems })),
   id: Type.Optional(editFields.id),
   title: editFields.title,
   history: Type.Optional(Type.Boolean()),
@@ -63,11 +63,33 @@ export const parameters = Type.Object({
 });
 export type Args = Type.Static<typeof parameters>;
 
+const initial = Type.Object(
+  { init: Type.Array(changes.items, { maxItems: batchLimits.maxItems }) },
+  { additionalProperties: false },
+);
+
+export function isInit(data: unknown): data is Type.Static<typeof initial> {
+  return (
+    Value.Check(initial, data) &&
+    data.init.every(
+      (task, index) =>
+        task.id === index + 1 &&
+        task.status === (index === 0 ? "active" : "pending") &&
+        task.reason === undefined,
+    )
+  );
+}
+
 export function replay(tasks: Map<number, Task>) {
   tasks.clear();
   let active = 0;
   let pending = 0;
   return (data: unknown) => {
+    if (isInit(data)) {
+      tasks.clear();
+      active = pending = 0;
+      data = data.init;
+    }
     if (!Value.Check(changes, data)) return false;
     const ids = new Set<number>();
     for (const task of data) {
@@ -84,6 +106,7 @@ export function replay(tasks: Map<number, Task>) {
 }
 
 function validChange(prior: Task | undefined, task: Task) {
+  if (!prior && task.status !== "active" && task.status !== "pending") return false;
   if (prior && !isOpen(prior)) return false;
   const needsReason = task.status === "blocked" || task.status === "failed";
   return needsReason === (task.reason !== undefined);
@@ -137,6 +160,7 @@ export function openTasks(tasks: ReadonlyMap<number, Task>) {
 }
 
 const fields: Record<Args["action"], string[]> = {
+  init: ["tasks", "phase"],
   add: ["tasks", "phase"],
   list: ["history", "offset"],
   update: ["updates"],
@@ -158,6 +182,7 @@ function validateFields(args: Args) {
 export function update(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
   validateFields(args);
   if (args.action === "list") return args.history ? [...tasks.values()] : openTasks(tasks);
+  if (args.action === "init") return args.tasks?.length === 0 ? [] : batch(new Map(), args);
   if (args.action === "add") return batch(tasks, args);
   if (args.action === "update") return editBatch(tasks, args);
   return edit(tasks, args);

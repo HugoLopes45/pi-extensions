@@ -50,7 +50,6 @@ export function page(tasks: Task[], offset = 0, history = false) {
 }
 
 export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
-  if (!tasks.size) return;
   const open = openTasks(tasks);
   const [active, next] = open;
   let text =

@@ -39,6 +39,8 @@ Use Node.js 22.19 or later and Pi 1.10.0.
 
 ## How it works
 
+Use `init` with task titles to replace the current objective, or with `tasks: []` to clear it. Use `add` to continue the same objective. Earlier branches remain available through `/tree`.
+
 Pi gives the model one tool, `todo`, and suggests using it for requested checklists or three or more meaningful steps. The model decides when to use it. Expand a grouped change to see all its original titles, even after later edits. The model still receives the compact reply. Errors stay visible.
 
 When a user request finishes, the interactive UI reports actionable, failed and blocked tasks without starting another turn. It shows the next active ID and title when available. It stays silent when all tasks are closed.
