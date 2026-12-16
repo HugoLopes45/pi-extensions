@@ -245,6 +245,13 @@ it("closes the last phase, not the last selected task's phase", async () => {
   ]);
 });
 
+it("shows the phase inline only in compact mode and keeps the active ID first", async () => {
+  const { call, render } = await widgetSession();
+  await call({ action: "add", phase: "Build", tasks: ["Bundle"] });
+  expect(render(40)).toEqual(["0/1 · ● #1 [Build] Bundle"]);
+  expect(render(80).join("\n")).not.toContain("[Build]");
+});
+
 it("shows issues alongside the active ID on a narrow screen, then an issue summary", async () => {
   const { call, render } = await widgetSession();
   await call({
@@ -672,6 +679,31 @@ it("keeps successful updates compact, with full details on expansion and visible
   expect(text()).toContain("Missing id");
 });
 
+it("expands the original batch after a later rename without changing the model reply", async () => {
+  const { session, call } = await start();
+  initTheme("dark");
+  const args = { action: "add", tasks: ["Inspect", "Implement", "Test"] };
+  expect(await call(args)).toBe("1 active: Inspect\n2-3 pending");
+  const result = session.messages.at(-2);
+  if (result?.role !== "toolResult") throw new Error("Missing tool result");
+  await call({ action: "rename", id: 3, title: "Other" });
+  const card = new ToolExecutionComponent(
+    "todo",
+    result.toolCallId,
+    args,
+    undefined,
+    session.getToolDefinition("todo"),
+    createMenuTui().tui,
+    import.meta.dirname,
+  );
+  card.setArgsComplete();
+  card.updateResult(result);
+  card.setExpanded(true);
+  const text = card.render(90).map(stripTerminalSequences).join("\n");
+  expect(text).toContain("2 pending: Implement");
+  expect(text).toContain("3 pending: Test");
+});
+
 it("offers only open tasks and skips the menu when all are closed", async () => {
   const { session, call } = await start();
   await call({ action: "add", tasks: ["A", "B", "C"] });
@@ -992,6 +1024,43 @@ async function work(
   });
   return requests;
 }
+
+it("reports unfinished work once after a shell-only run without another model call", async () => {
+  const agent = await start();
+  await agent.call({ action: "add", tasks: ["Review", "Build", "Test"] });
+  await agent.call({ action: "block", id: 1, reason: "Waiting" });
+  const { session } = agent;
+  const notify = vi.fn<ExtensionContext["ui"]["notify"]>();
+  await session.bindExtensions({
+    uiContext: { ...session.extensionRunner.getUIContext(), notify },
+  });
+  const requests = await work(agent, [
+    fauxAssistantMessage(fauxToolCall("bash", { command: "true" })),
+  ]);
+  expect(requests).toHaveLength(2);
+  expect(notify).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("2 actionable, 1 blocked. Next: #2 Build"),
+    "warning",
+  );
+  notify.mockClear();
+  await agent.call({
+    action: "update",
+    updates: [
+      { action: "fail", id: 2, reason: "Mismatch" },
+      { action: "done", id: 3 },
+    ],
+  });
+  expect(notify).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining("1 failed, 1 blocked"),
+    "warning",
+  );
+  notify.mockClear();
+  await agent.call({ action: "cancel", id: 2 });
+  expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("1 blocked"), "info");
+  notify.mockClear();
+  await agent.call({ action: "cancel", id: 1 });
+  expect(notify).not.toHaveBeenCalled();
+});
 
 it("adds one hidden planning hint after three successful tool rounds without a new turn or changing the prefix", async () => {
   const agent = await start();
