@@ -931,6 +931,10 @@ function publishAfterOpen(value: unknown) {
       });
     }, 300);
     setTimeout(() => {
+      void connection.sendRequest("workspace/diagnostic/refresh");
+    }, 1800);
+    setTimeout(() => {
+      log("idle");
       void connection.sendNotification("$/progress", {
         token: "index",
         value: { kind: "end" },
@@ -1009,10 +1013,11 @@ function publishAfterLoad(uri: string, version: number) {
   // Progress reports without a begin keep arriving, so the server is never quiet and holds no token.
   if (mode === "pull-progress-chatter")
     setInterval(() => {
-      void connection.sendNotification("$/progress", {
-        token: "chatter",
-        value: { kind: "report", message: "working" },
-      });
+      for (let i = 0; i < 50; i++)
+        void connection.sendNotification("$/progress", {
+          token: "chatter",
+          value: { kind: "report", message: "working" },
+        });
     }, 200);
 }
 connection.onNotification("textDocument/didOpen", async (value: unknown) => {

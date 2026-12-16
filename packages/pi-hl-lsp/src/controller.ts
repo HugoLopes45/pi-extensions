@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { errorText } from "pi-hl-utils/errors";
@@ -438,39 +437,33 @@ async function quietOrRefresh(
   signal: AbortSignal,
   progress: AbortSignal,
 ): Promise<"refreshed" | "quiet" | "busy"> {
-  const bound = Promise.withResolvers<"busy">();
-  const stop = () => bound.resolve("busy");
+  if (progress.aborted) return "busy";
+  const result = Promise.withResolvers<"quiet" | "busy">();
+  const stop = () => result.resolve("busy");
+  const abort = () =>
+    result.reject(abortReason(signal, "No settled diagnostics before the timeout"));
+  if (signal.aborted) {
+    abort();
+    return result.promise;
+  }
+  const timer = setTimeout(() => result.resolve("quiet"), QUIET_MS);
+  const unsubscribe = client.onActivity(() => timer.refresh());
   progress.addEventListener("abort", stop, { once: true });
+  signal.addEventListener("abort", abort, { once: true });
   try {
-    return await quietLoop(client, refreshed, signal, progress, bound.promise);
+    const outcome = await Promise.race([
+      result.promise,
+      refreshed.then(() => "refreshed" as const),
+    ]);
+    if (outcome !== "quiet" || !client.busy) return outcome;
   } finally {
+    unsubscribe();
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
     progress.removeEventListener("abort", stop);
   }
-}
-
-async function quietLoop(
-  client: LanguageServer,
-  refreshed: Promise<true>,
-  signal: AbortSignal,
-  progress: AbortSignal,
-  bound: Promise<"busy">,
-): Promise<"refreshed" | "quiet" | "busy"> {
-  for (;;) {
-    if (progress.aborted) return "busy";
-    const quiet = delay(QUIET_MS, false, { signal }).catch(() => {
-      throw abortReason(signal, "No settled diagnostics before the timeout");
-    });
-    const outcome = await Promise.race([
-      refreshed.then(() => "refreshed" as const),
-      quiet.then(() => "quiet" as const),
-      client.nextActivity.then(() => "active" as const),
-      bound,
-    ]);
-    if (outcome === "busy") return outcome;
-    if (outcome === "active") continue;
-    if (outcome === "refreshed" || !client.busy) return outcome;
-    if (!(await client.awaitIdle(AbortSignal.any([signal, progress])))) return "busy";
-  }
+  if (!(await client.awaitIdle(AbortSignal.any([signal, progress])))) return "busy";
+  return quietOrRefresh(client, refreshed, signal, progress);
 }
 
 // A progress token still open at the progress bound leaves the last settled answer, or none.
