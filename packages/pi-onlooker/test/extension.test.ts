@@ -29,13 +29,13 @@ import "./fixtures/observer-extension.js";
 import { onTestFinished, expect, it, vi } from "vitest";
 
 /**
- * Pi 1.1 stamps each assistant message with the wall-clock `durationMs` of its call. Two runtimes
+ * Pi stamps each assistant message with the wall-clock `durationMs` of its call. Two runtimes
  * differ by a few milliseconds under load, so every transcript compared here zeroes it.
  */
 const withStableDuration = <Message extends object>(message: Message): Message =>
   "durationMs" in message ? { ...message, durationMs: 0 } : message;
 
-/** Pi 0.86+ records tool declarations on system messages; compare declarations, not callbacks. */
+/** Pi records tool declarations on system messages; compare declarations, not callbacks. */
 function sessionTranscript(runtime: AgentSessionRuntime) {
   return runtime.session.messages.map((message) => {
     if (message.role === "system" && message.toolsAdded) {
@@ -231,86 +231,52 @@ const askTool = {
 // `only` lists the full script declaration of each hidden tool.
 const askSample = `${askTool.description}\n\ncodemode tool declaration:\n\`\`\`ts\ndeclare const tools: { onlooker_ask(args: {\n  // @minLength 1\n  message: string;\n}): Promise<string>; };\n\`\`\``;
 
-/**
- * onlooker_ask as Pi declares it: with codemode `on` before Pi 1.9, a script-callable text tool's
- * description ends with what a call resolves to, as it does for the built-in `edit`.
- */
-function declaredAsk(request: Context) {
-  const edit = request.tools?.find((tool) => tool.name === "edit")?.description;
-  return edit?.endsWith("`tools.edit(args)` resolves to a string.")
-    ? {
-        ...askTool,
-        description: `${askTool.description}\n\nCodemode: \`tools.onlooker_ask(args)\` resolves to a string.`,
-      }
-    : askTool;
+function codemodeSection(text: string | null | undefined) {
+  if (!text?.includes("</codemode>")) throw new Error("Missing codemode section");
+  return text;
 }
 
 /** A disabled run's first main request and system message, with onlooker_ask added the way Pi adds it. */
 function withAsk(codemodeMode: CodemodeMode, request: Context, system: SystemMessage) {
-  const ask = declaredAsk(request);
   const toolsAdded = system.toolsAdded ?? [];
   if (codemodeMode !== "only") {
     return {
-      request: { ...request, tools: [...(request.tools ?? []), ask] },
-      system: { ...system, toolsAdded: [...toolsAdded, ask] },
+      request: { ...request, tools: [...(request.tools ?? []), askTool] },
+      system: { ...system, toolsAdded: [...toolsAdded, askTool] },
     };
   }
-  // Pi 1.9 lists hidden tools in a `codemode` system prompt section, before in the codemode description.
-  if (request.systemPrompt?.includes("</codemode>")) {
-    const listed = `\n### \`onlooker_ask\`\n${askSample}\n\n</codemode>`;
-    const codemode = system.sections?.codemode?.replace("</codemode>", listed);
-    return {
-      request: { ...request, systemPrompt: request.systemPrompt.replace("</codemode>", listed) },
-      system: {
-        ...system,
-        sections: { ...system.sections, codemode },
-        toolsAdded: [...toolsAdded, ask],
-      },
-    };
-  }
-  const scriptedAsk = stringContaining(`### \`onlooker_ask\`\n${askSample}`);
-  const withScriptedAsk = (tools: NonNullable<Context["tools"]> = []) =>
-    tools.map((tool) => (tool.name === "codemode" ? { ...tool, description: scriptedAsk } : tool));
+  const prompt = codemodeSection(request.systemPrompt);
+  const listed = `\n### \`onlooker_ask\`\n${askSample}\n\n</codemode>`;
+  const codemode = codemodeSection(system.sections?.codemode).replace("</codemode>", listed);
   return {
-    request: { ...request, tools: withScriptedAsk(request.tools) },
-    system: { ...system, toolsAdded: [...withScriptedAsk(toolsAdded), ask] },
+    request: {
+      ...request,
+      systemPrompt: prompt.replace("</codemode>", listed),
+    },
+    system: {
+      ...system,
+      sections: { ...system.sections, codemode },
+      toolsAdded: [...toolsAdded, askTool],
+    },
   };
 }
 
-/** The disabled run's follow-up tools, state and system delta, as Pi gives them once onlooker_ask is withdrawn. */
-function withoutAsk(
+function withdrawal(
   codemodeMode: CodemodeMode,
-  followUp: Context | undefined,
   disabled: AgentSessionRuntime,
+  followUp: Context | undefined,
 ) {
-  const state = sessionState(disabled);
-  const delta = { role: "system", content: "", timestamp: anyInstance(Number) };
-  if (codemodeMode !== "only")
-    return { followUp: {}, state, delta: { ...delta, toolsRemoved: [{ name: "onlooker_ask" }] } };
-  if (followUp?.systemPrompt?.includes("</codemode>")) {
-    // Pi 1.9 restores the disabled `codemode` section.
-    const codemode = sessionTranscript(disabled).find(isSystem)?.sections?.codemode;
-    return {
-      followUp: {},
-      state,
-      delta: { ...delta, sections: { codemode }, toolsRemoved: [{ name: "onlooker_ask" }] },
-    };
-  }
-  // Before Pi 1.9, withdrawing onlooker_ask changes the codemode description, so Pi redeclares codemode
-  // after the other declared tools.
-  const codemodeLast = <T extends { name: string }>(tools: T[] = []) => [
-    ...tools.filter((tool) => tool.name !== "codemode"),
-    ...tools.filter((tool) => tool.name === "codemode"),
-  ];
-  return {
-    followUp: { tools: codemodeLast(followUp?.tools) },
-    state: { ...state, tools: codemodeLast(state.tools) },
-    delta: {
-      ...delta,
-      toolsAdded: state.tools.filter((tool) => tool.name === "codemode"),
-      toolsRemoved: [{ name: "codemode" }, { name: "onlooker_ask" }],
-    },
+  const delta = {
+    role: "system",
+    content: "",
+    timestamp: anyInstance(Number),
+    toolsRemoved: [{ name: "onlooker_ask" }],
   };
+  if (codemodeMode !== "only") return delta;
+  const codemode = codemodeSection(sessionTranscript(disabled).find(isSystem)?.sections?.codemode);
+  expect(codemode).toContain("### `edit`");
+  expect(followUp?.systemPrompt).toContain(codemode);
+  return { ...delta, sections: { codemode } };
 }
 
 it.each(codemodeModes)(
@@ -354,17 +320,19 @@ it.each(codemodeModes)(
     for (const runtime of [disabled, enabled])
       await runtime.session.prompt("Continue with on-demand advice disabled.");
     expect(mainRequests).toHaveLength(4);
-    // Pi 0.99 declares the removed tool with an appended delta instead of rewriting the prefix.
+    // Pi declares the removed tool with an appended delta instead of rewriting the prefix.
     const [disabledFollowUp, enabledFollowUp] = mainRequests.slice(2);
-    const expected = withoutAsk(codemodeMode, disabledFollowUp, disabled);
-    expect({ ...enabledFollowUp, messages: conversation(enabledFollowUp?.messages) }).toEqual({
+    const delta = withdrawal(codemodeMode, disabled, disabledFollowUp);
+    expect({
+      ...enabledFollowUp,
+      messages: conversation(enabledFollowUp?.messages),
+    }).toEqual({
       ...disabledFollowUp,
       messages: conversation(disabledFollowUp?.messages),
-      ...expected.followUp,
     });
-    expect(sessionState(enabled)).toEqual(expected.state);
+    expect(sessionState(enabled)).toEqual(sessionState(disabled));
     expect(sessionTranscript(disabled).filter(isSystem)).toHaveLength(1);
-    expect(sessionTranscript(enabled).filter(isSystem).slice(1)).toEqual([expected.delta]);
+    expect(sessionTranscript(enabled).filter(isSystem).slice(1)).toEqual([delta]);
     await enabled.session.prompt("/onlooker on");
     await enabled.session.prompt("Recreate the private Onlooker session.");
     expect(reviewRequests).toHaveLength(2);
