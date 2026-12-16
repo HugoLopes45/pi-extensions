@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Require fresh proof when another extension rewrites a command into a previously verified check and the rerun fails.
+
 ## 0.2.0
 
 ### Minor Changes

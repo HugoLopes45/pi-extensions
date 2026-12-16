@@ -1,6 +1,6 @@
 {
   "name": "@hugolopes45/pi-goal",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Keep Pi working toward a bounded goal with evidence for each deliverable.",
   "keywords": [
     "goal",

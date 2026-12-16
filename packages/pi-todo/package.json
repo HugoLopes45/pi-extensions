@@ -1,6 +1,6 @@
 {
   "name": "@hugolopes45/pi-todo",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Track unfinished work on the current Pi session branch.",
   "keywords": [
     "pi-extension",

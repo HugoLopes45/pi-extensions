@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Keep the parent and sibling debug sessions alive when a child connection closes unexpectedly. Report the lost child once.
+
 ## 0.1.2
 
 ### Patch Changes

@@ -2,6 +2,16 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.10.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Keep known extra usage charges and exhausted limits visible in `/claude-pro` when the usage lookup fails.
+
 ## 1.4.7
 
 ### Patch Changes
