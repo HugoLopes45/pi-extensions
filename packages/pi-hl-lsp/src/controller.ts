@@ -852,31 +852,53 @@ function priorFor({ file, errors, correlated, result }: Prior & { result: Observ
 }
 
 const replacements = Type.Object({
-  edits: Type.Array(Type.Object({ oldText: Type.String({ minLength: 1 }) })),
+  edits: Type.Array(
+    Type.Object({
+      oldText: Type.String({ minLength: 1 }),
+      newText: Type.String(),
+    }),
+  ),
 });
 const replacement = Type.Object({ content: Type.String() });
 
-function touchedLines(text: string, input: unknown) {
+function touchedLines({ file, text }: Document, input: unknown) {
+  const context: number[] = [];
   if (Value.Check(replacement, input)) {
+    // A code prefix can change every declaration's visibility. Only skip plain header comments.
+    const header = file.endsWith(".py")
+      ? // Python encoding declarations depend on the first two lines. Only skip one comment before code.
+        /^# [^:=\r\n]*\r?\n(?=[^#\s])/u
+      : /\.[cm]?[jt]sx?$/u.test(file)
+        ? /^(?:\/\/ [^@\r\n\u2028\u2029]*\r?\n)+/u
+        : undefined;
+    if (header && text.replace(header, "") === input.content.replace(header, "")) return;
     const after = input.content.split(lineBreak);
-    return text.split(lineBreak).flatMap((line, i) => (line === after[i] ? [] : [i]));
+    const lines = text.split(lineBreak).flatMap((line, i) => (line === after[i] ? [] : [i]));
+    return { lines, context };
   }
-  if (!Value.Check(replacements, input)) return [];
+  if (!Value.Check(replacements, input)) return;
   const source = text.replaceAll("\r\n", "\n");
-  return input.edits.flatMap(({ oldText }) => {
+  const lines: number[] = [];
+  for (const { oldText, newText } of input.edits) {
     const old = oldText.replaceAll("\r\n", "\n");
     const start = source.indexOf(old);
     if (start < 0 || source.lastIndexOf(old) !== start)
       throw new Error("Cannot locate the exact edit");
     const line = source.slice(0, start).split("\n").length - 1;
-    return old.split("\n").map((_, i) => line + i);
-  });
+    const before = old.split("\n");
+    const after = newText.split(lineBreak);
+    before.forEach((part, i) => {
+      if (part === after[i]) context.push(line + i);
+      else lines.push(line + i);
+    });
+  }
+  return { lines, context };
 }
 
 async function callerFiles(
   instance: Instance,
   document: Document,
-  lines: number[],
+  { lines, context }: { lines: number[]; context: number[] },
   signal: AbortSignal,
   limit: number,
   budgetMs: number,
@@ -887,7 +909,7 @@ async function callerFiles(
   await instance.client.settled(signal, budgetMs);
   const textDocument = { uri: document.uri };
   const symbols = await instance.client.request(method.symbols, { textDocument }, signal);
-  const positions = touchedSymbols(symbols, lines);
+  const positions = touchedSymbols(symbols, lines, context);
   const responses = await Promise.allSettled(
     positions
       .slice(0, limit)
@@ -1333,12 +1355,12 @@ export class LspController {
     limit: number,
     batch: EditBaseline,
   ) {
-    const lines = touchedLines(document.text, input);
-    if (!lines.length) return;
+    const touched = touchedLines(document, input);
+    if (!touched || (!touched.lines.length && !touched.context.length)) return;
     const { files, omitted } = await callerFiles(
       instance,
       document,
-      lines,
+      touched,
       signal,
       limit,
       this.halfTimeoutMs,

@@ -183,15 +183,22 @@ export function formatCalls(
 }
 
 // Use the selection (the name), not the start of the entire declaration, for references.
-export function touchedSymbols(response: unknown, lines: number[]): Static<typeof position>[] {
+export function touchedSymbols(
+  response: unknown,
+  lines: number[],
+  context: number[],
+): Static<typeof position>[] {
   if (response === null) return [];
   if (!Value.Check(Type.Array(Type.Unknown()), response)) throw unexpected("symbols");
   let remaining = symbolLimit;
   const changed = lines.toSorted((a, b) => a - b);
-  function visit(nodes: unknown[], depth: number): Static<typeof position>[] {
+  const surrounding = context.toSorted((a, b) => a - b);
+  const edited: Static<typeof position>[] = [];
+  const fallback: Static<typeof position>[] = [];
+  function visit(nodes: unknown[], depth: number) {
     remaining -= nodes.length;
     if (remaining < 0 || depth >= maxSymbolDepth) throw new Error("symbol limit exceeded");
-    return nodes.flatMap((item) => {
+    for (const item of nodes) {
       const symbol = Value.Check(symbolInformation, item)
         ? {
             range: item.location.range,
@@ -200,14 +207,15 @@ export function touchedSymbols(response: unknown, lines: number[]): Static<typeo
           }
         : checked(documentSymbol, item, "symbols");
       const span = symbol.range;
-      if (!overlaps(changed, span)) return [];
-      return [
-        symbol.selectionRange.start,
-        ...(symbol.children?.length ? visit(symbol.children, depth + 1) : []),
-      ];
-    });
+      // A body edit changes the declaration even if its name line is unchanged.
+      if (overlaps(changed, span)) edited.push(symbol.selectionRange.start);
+      else if (overlaps(surrounding, span)) fallback.push(symbol.selectionRange.start);
+      else continue;
+      if (symbol.children?.length) visit(symbol.children, depth + 1);
+    }
   }
-  return visit(response, 0);
+  visit(response, 0);
+  return edited.concat(fallback);
 }
 
 function overlaps(lines: number[], span: Static<typeof range>) {
