@@ -702,6 +702,7 @@ function reportedFindings(value: unknown): object[] {
     [
       "error-lines",
       "slow-error-lines",
+      "push-on-change",
       "format-errors",
       "rename-errors",
       "rename-file-errors",
@@ -742,6 +743,8 @@ const versionedModes = new Set<string | undefined>([
   "format-errors",
   ...codeActionModes,
   "slow-error-lines",
+  "push-on-change",
+  "push-disk-race",
   "string-code",
   "pull-withdrawn",
   "pull-and-push",
@@ -823,6 +826,18 @@ function silent(uri: string, changed: boolean): boolean {
     (changed && (mode === "dedupe-empty" || mode === "caller-silent-change"))
   );
 }
+async function deferPublication(uri: string, changed: boolean) {
+  if (mode === "push-disk-race") writeFileSync(fileURLToPath(uri), "ERROR\n");
+  if (mode === "push-on-change" && !changed) {
+    log(`pending diagnostics ${uri}`);
+    return true;
+  }
+  if (mode === "slow-error-lines") {
+    log(`pending diagnostics ${uri}`);
+    await delay(1000);
+  }
+  return false;
+}
 // `changed` marks didChange; dedupe-empty stays silent for it, as cli.mjs:21942 does.
 async function publishDiagnostics(value: unknown, changed: boolean) {
   if (!Value.Check(opened, value)) throw new Error("Invalid didOpen fixture message");
@@ -831,10 +846,7 @@ async function publishDiagnostics(value: unknown, changed: boolean) {
   if (Value.Check(openedText, value)) openText.set(uri, value.textDocument.text);
   synchronized = uri;
   if (silent(uri, changed)) return;
-  if (mode === "slow-error-lines") {
-    log(`pending diagnostics ${uri}`);
-    await delay(1000);
-  }
+  if (await deferPublication(uri, changed)) return;
   if (mode === "staged") {
     await connection.sendNotification("textDocument/publishDiagnostics", {
       uri,
@@ -1054,6 +1066,18 @@ connection.onNotification("textDocument/didChange", async (value: unknown) => {
   if (syncLog && Value.Check(opened, value)) log(`didChange ${value.textDocument.version}`);
   if (Value.Check(opened, value) && value.textDocument.uri.endsWith("/index.ts"))
     changedSource = true;
+  if (mode === "push-on-change" && Value.Check(opened, value)) {
+    // Deliver the withheld clean didOpen only after the replacement is in flight.
+    const { uri } = value.textDocument;
+    const version = openVersions.get(uri);
+    if (version === undefined) throw new Error("Missing didOpen version");
+    await connection.sendNotification("textDocument/publishDiagnostics", {
+      uri,
+      version,
+      diagnostics: [],
+    });
+    log(`stale publication ${uri}`);
+  }
   await publishDiagnostics(value, true);
 });
 connection.onNotification("textDocument/didClose", (value: unknown) => {

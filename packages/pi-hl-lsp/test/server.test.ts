@@ -364,21 +364,26 @@ it("gives initialization its own budget, longer than the request timeout", async
   });
 });
 
-it("bounds notification writes when the server stops reading", async () => {
+it("bounds notification writes and closes after an uncertain didOpen", async () => {
   const client = await server("backpressure");
   await client.initialize();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const outcome = await Promise.race([
-      client.notify("large", { text: "x".repeat(4 * 1024 * 1024) }).then(
-        () => "sent",
-        () => "rejected",
-      ),
+    const outcome = Promise.race([
+      client.notify("textDocument/didOpen", {
+        textDocument: {
+          uri: "file:///index.ts",
+          languageId: "typescript",
+          version: 1,
+          text: "x".repeat(4 * 1024 * 1024),
+        },
+      }),
       new Promise<string>((resolve) => {
         timer = setTimeout(() => resolve("not bounded"), 1500);
       }),
     ]);
-    expect(outcome).toBe("rejected");
+    await expect(outcome).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(client.active).toBe(false);
   } finally {
     clearTimeout(timer);
   }
