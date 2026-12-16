@@ -5,7 +5,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { errorText } from "pi-hl-utils/errors";
 import { formatDuration, joinInline, noticeText, statusMark, widgetLines } from "pi-hl-utils/ui";
 
-import { observe, status, tail } from "./job.js";
+import { observe, recoverWorker, status, tail } from "./job.js";
 
 export const key = "pi-hl-background";
 const reported = key + "-reported";
@@ -144,6 +144,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       }
     }
     if (restored) {
+      recoverWorker(dir);
       const result = status(dir);
       if (result !== "running") {
         ctx.ui.notify("Background #" + id + ": " + result + ". Use /bg for output.");

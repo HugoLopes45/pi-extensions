@@ -56,6 +56,7 @@ A Bash timeout still applies from launch. For example, a 2400-second timeout doe
 
 - The first direct Bash call starts the worker. After Pi exits, the worker stays alive until its jobs finish. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
 - Job output stays in private `/tmp/hl-bg-*` directories. Logs can contain sensitive data. Each log retains the first 16 MiB and, on overflow, a truncation marker and up to 3800 trailing bytes at completion. This limit does not apply to files the command writes. Remove old logs through `/bg`. The operating system can remove them. Jobs do not survive a reboot.
+- On resume, a missing worker process without a recorded exit yields `worker lost` and frees its job slot. The command may still be running. Inspect its effects before retrying. Older jobs without worker metadata and reused process IDs can still appear running.
 - A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
 - This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.
 

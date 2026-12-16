@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, statSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -20,6 +20,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { errorCode } from "pi-hl-utils/errors";
 import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
 import { it, expect, onTestFinished } from "vitest";
 
@@ -207,9 +208,20 @@ it("hands off once without replacing the shell deadline", async () => {
 });
 
 it("recovers a running job on reload", async () => {
-  const { session, call } = await start();
-  await call("bash", { command: "sleep 0.6; echo resumed", background: true });
-  await session.reload();
+  const { session, call, notices } = await start();
+  const gate = resolve(mkdtempSync("/tmp/hl-bg-gate-"), "release");
+  await call("bash", {
+    command: `until test -f '${gate}'; do sleep 0.05; done; echo resumed`,
+    background: true,
+    timeout: 5,
+  });
+  try {
+    await session.reload();
+    expect(await call("background", { id: 1 })).toContain("running");
+    expect(notices.join(" ")).not.toContain("worker lost");
+  } finally {
+    writeFileSync(gate, "");
+  }
   await expect.poll(() => call("background", { id: 1 }), { timeout: 2500 }).toContain("resumed");
 });
 
@@ -420,6 +432,46 @@ it("shows progress and opens the selected output from /bg", async () => {
   expect(notices.join(" ")).toContain("progress 35%");
   await call("background", { id: 1, stop: true });
   await expect.poll(() => widget(60)).toEqual([]);
+});
+
+it("releases a lost worker's slot when resuming without an exit record", async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "hl-background-test-"));
+  const manager = SessionManager.create(import.meta.dirname, dir);
+  const first = await start(30, manager);
+  const pid = Number(await first.call("bash", { command: "echo $PPID" }));
+  expect(pid).toBeGreaterThan(1);
+  await first.call("bash", {
+    command: "echo retained; sleep 0.5",
+    background: true,
+  });
+  const entry = manager
+    .getEntries()
+    .find((item) => item.type === "custom" && item.customType === "pi-hl-background");
+  if (entry?.type !== "custom" || typeof entry.data !== "string") throw new Error("Missing job");
+  const file = manager.getSessionFile();
+  if (!file) throw new Error("Missing session file");
+  await first.close();
+  await expect
+    .poll(
+      () => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch (error) {
+          return errorCode(error) === "ESRCH";
+        }
+      },
+      { timeout: 3000 },
+    )
+    .toBe(true);
+  // Recreate the on-disk state after a crash with no Pi process to record the loss.
+  renameSync(resolve(entry.data, "result"), resolve(entry.data, "pending"));
+  const next = await start(30, SessionManager.open(file, dir), 1);
+  expect(next.notices.join(" ")).toContain("Background #1: worker lost");
+  expect(existsSync(resolve(entry.data, "result"))).toBe(false);
+  expect(await next.call("background", {})).toContain("#1 worker lost");
+  expect(await next.call("background", { id: 1 })).toContain("retained");
+  expect(await next.call("bash", { command: "printf fresh", background: true })).toContain("fresh");
 });
 
 it("reports jobs completed while Pi was closed on resume", async () => {
