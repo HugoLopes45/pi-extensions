@@ -5,10 +5,12 @@ import {
   type ExtensionContext,
   type BashOperations,
 } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { defineLayeredSettings } from "pi-hl-utils/layered-settings";
 import { acceptNullForOptionalArguments } from "pi-hl-utils/null-optional-arguments";
 import { registerSteering, subscribeSteering, hasSteering } from "pi-hl-utils/steering";
 import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
 
 import {
   supervisor,
@@ -34,6 +36,25 @@ const config = defineLayeredSettings({
     { additionalProperties: false },
   ),
 });
+
+const labelOptions = {
+  minLength: 1,
+  maxLength: 64,
+  description: "Short non-sensitive job name for /bg, such as Run tests. Omit arguments and paths.",
+};
+// Keep Unicode properties out of provider-facing schemas.
+const labelSchema = Type.String({
+  ...labelOptions,
+  pattern: "^\\p{Zs}*[^\\p{Cc}\\p{Cf}\\p{Z}][^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]*$",
+});
+const savedJob = Type.Object({
+  dir: Type.String(),
+  label: Type.Optional(labelSchema),
+});
+function validateLabel(label?: string) {
+  if (label !== undefined && (!Value.Check(labelSchema, label) || !visibleWidth(label.trim())))
+    throw new Error("Provide a single-line job label (1-64 characters).");
+}
 
 const jobSchema = Type.Object({
   id: Type.Integer(),
@@ -68,7 +89,7 @@ function message(text: string) {
 export default function background(pi: ExtensionAPI) {
   registerSteering(pi);
   const worker = supervisor();
-  const jobs: (string | undefined)[] = [];
+  const jobs: (Static<typeof savedJob> | undefined)[] = [];
   let observer: ReturnType<typeof monitor> | undefined;
   pi.on("before_agent_start", (event) => {
     if (event.messageType === "user") observer?.newPrompt();
@@ -127,15 +148,12 @@ export default function background(pi: ExtensionAPI) {
     jobs.length = 0;
     const observer = monitor(pi, ctx);
     for (const entry of ctx.sessionManager.getEntries()) {
-      if (
-        entry.type === "custom" &&
-        entry.customType === namespace &&
-        typeof entry.data === "string"
-      ) {
-        const dir = owned(entry.data, session) ? entry.data : undefined;
-        jobs.push(dir);
-        if (dir) observer.track(dir, jobs.length, true);
-      }
+      if (entry.type !== "custom" || entry.customType !== namespace) continue;
+      // Every saved job owns its session-wide number, even when its log cannot be opened.
+      const data = typeof entry.data === "string" ? { dir: entry.data } : entry.data;
+      const job = Value.Check(savedJob, data) && owned(data.dir, session) ? data : undefined;
+      jobs.push(job);
+      if (job) observer.track(job.dir, jobs.length, true, job.label);
     }
     return observer;
   }
@@ -162,6 +180,7 @@ export default function background(pi: ExtensionAPI) {
       ]),
       parameters: Type.Object({
         ...native.parameters.properties,
+        label: Type.Optional(Type.String(labelOptions)),
         background: Type.Optional(
           Type.Boolean({
             description:
@@ -170,6 +189,7 @@ export default function background(pi: ExtensionAPI) {
         ),
       }),
       async execute(id, args, signal, update, context) {
+        validateLabel(args.label);
         const settings = pi.getSettings();
         const { shellPath, shellCommandPrefix } = settings;
         const raw = namespace in settings ? settings[namespace] : {};
@@ -188,14 +208,15 @@ export default function background(pi: ExtensionAPI) {
             const dir = await worker.start(session, command, cwd, opts, shellPath);
             const result = await wait(id, session, dir, opts, args.background === true, after);
             if (typeof result === "number") return { exitCode: result };
-            pi.appendEntry(namespace, dir);
+            const saved = args.label ? { dir, label: args.label } : { dir };
+            pi.appendEntry(namespace, args.label ? saved : dir);
             const job = {
-              id: jobs.push(dir),
+              id: jobs.push(saved),
               reason: result,
               log_path: dir + "/output",
             };
             reserved.delete(slot);
-            current.track(dir, job.id);
+            current.track(dir, job.id, false, args.label);
             throw new Promoted(job, tail(dir));
           },
         };
@@ -226,7 +247,14 @@ export default function background(pi: ExtensionAPI) {
     pi.registerTool(acceptNullForOptionalArguments(wrapper));
   });
   function list() {
-    return jobs.map((path, i) => "#" + (i + 1) + " " + (path ? status(path) : "unavailable"));
+    return jobs.map(
+      (job, i) =>
+        "#" +
+        (i + 1) +
+        " " +
+        (job ? status(job.dir) : "unavailable") +
+        (job?.label ? " · " + job.label : ""),
+    );
   }
   function details(dir: string, id?: number) {
     const result = status(dir);
@@ -256,8 +284,9 @@ export default function background(pi: ExtensionAPI) {
     const selected = await ctx.ui.select("Background", rows);
     if (!selected) return;
     const index = rows.indexOf(selected);
-    const dir = jobs[index];
-    if (!dir) return;
+    const job = jobs[index];
+    if (!job) return;
+    const { dir } = job;
     const action = await ctx.ui.select(selected, [
       "Show output",
       status(dir) === "running" ? "Stop" : "Remove",
@@ -277,7 +306,7 @@ export default function background(pi: ExtensionAPI) {
       stop: Type.Optional(Type.Boolean()),
     }),
     execute(_id, { id, stop: cancel }) {
-      const dir = id ? jobs[id - 1] : undefined;
+      const dir = id ? jobs[id - 1]?.dir : undefined;
       if (!dir && (id || cancel))
         throw new Error("Unknown background job. List jobs before selecting an id.");
       if (dir && cancel) stop(dir);
