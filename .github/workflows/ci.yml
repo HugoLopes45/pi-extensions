@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      package:
+        description: Exact public npm package to release on main (leave blank for checks only)
+        type: string
+        required: false
   pull_request:
   push:
     branches: [main]
@@ -185,7 +190,7 @@ jobs:
   plan:
     name: Plan releases
     needs: [check, pi-compat, workflow-security]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.package != ''))
     runs-on: ubuntu-latest
     outputs:
       packages: ${{ steps.plan.outputs.packages }}
@@ -194,12 +199,22 @@ jobs:
         with:
           persist-credentials: false
       - id: plan
+        env:
+          TARGET_PACKAGE: ${{ inputs.package }}
         run: |
+          # GitHub expression comparisons ignore case; release only from the exact branch.
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo 'packages=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           packages='[]'
+          matched=false
           for manifest in packages/*/package.json; do
             # A private package is shared code bundled into the extensions, never published.
             if [ "$(jq -r '.private // false' "$manifest")" = true ]; then continue; fi
             package=$(jq -r .name "$manifest")
+            if [ -n "$TARGET_PACKAGE" ] && [ "$package" != "$TARGET_PACKAGE" ]; then continue; fi
+            matched=true
             version=$(jq -r .version "$manifest")
             status=$(curl --silent --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/$package/$version")
             if [ "$status" != 200 ] && [ "$status" != 404 ]; then
@@ -217,6 +232,10 @@ jobs:
               packages=$(jq --compact-output --arg package "$package" --arg directory "${manifest%/*}" '. + [{$package, $directory}]' <<< "$packages")
             fi
           done
+          if [ "$matched" = false ]; then
+            echo "No public package matches the requested npm name." >&2
+            exit 1
+          fi
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
 
   release:
