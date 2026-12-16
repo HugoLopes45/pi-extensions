@@ -14,26 +14,44 @@ export interface DapOutputChunk {
 /** Retains only bounded unread Debuggee output until a tool operation drains it. */
 export class DapOutputBuffer {
   private content = Buffer.alloc(0);
-  private discardedBytes = 0;
+  private written = 0;
 
-  /** Append Debuggee output in protocol event order. */
+  /** Grow only until the first wrap, then overwrite the oldest bytes in place. */
   append(output: string): void {
-    const combined = Buffer.concat([this.content, Buffer.from(output)]);
-    let overflow = Math.max(0, combined.length - DAP_MAX_OUTPUT_BYTES);
-    while (overflow < combined.length && ((combined[overflow] ?? 0) & 0xc0) === 0x80) overflow++;
-    this.discardedBytes += overflow;
-    this.content = overflow === 0 ? combined : Buffer.from(combined.subarray(overflow));
+    const bytes = Buffer.from(output);
+    const end = this.written + bytes.length;
+    const size = Math.min(end, DAP_MAX_OUTPUT_BYTES);
+    if (size > this.content.length) {
+      const capacity = Math.min(DAP_MAX_OUTPUT_BYTES, Math.max(size, this.content.length * 2));
+      const next = Buffer.allocUnsafe(capacity);
+      this.content.copy(next, 0, 0, this.written);
+      this.content = next;
+    }
+    const skip = Math.max(0, bytes.length - DAP_MAX_OUTPUT_BYTES);
+    const offset = (this.written + skip) % DAP_MAX_OUTPUT_BYTES;
+    const copied = bytes.copy(this.content, offset, skip);
+    if (skip + copied < bytes.length) bytes.copy(this.content, 0, skip + copied);
+    this.written = end;
   }
 
-  /** Return and clear all currently unread Debuggee output. */
+  peek(): DapOutputChunk {
+    const discarded = Math.max(0, this.written - DAP_MAX_OUTPUT_BYTES);
+    const start = discarded % DAP_MAX_OUTPUT_BYTES;
+    // Decode after joining the two spans: a character can straddle the wrap.
+    const bytes =
+      start === 0
+        ? this.content.subarray(0, this.written)
+        : Buffer.concat([this.content.subarray(start), this.content.subarray(0, start)]);
+    let skip = 0;
+    while (((bytes[skip] ?? 0) & 0xc0) === 0x80) skip++;
+    return { discardedBytes: discarded + skip, text: bytes.toString("utf8", skip) };
+  }
+
   drain(): DapOutputChunk {
-    const drained = {
-      discardedBytes: this.discardedBytes,
-      text: this.content.toString("utf8"),
-    };
+    const result = this.peek();
+    this.written = 0;
     this.content = Buffer.alloc(0);
-    this.discardedBytes = 0;
-    return drained;
+    return result;
   }
 }
 

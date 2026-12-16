@@ -19,6 +19,17 @@ test("retains the newest unread Debuggee output and reports discarded bytes", ()
   expect(output.drain()).toEqual({ discardedBytes: 0, text: "" });
 });
 
+test("observation preserves a wrapped character and the discarded byte count until drain", () => {
+  const output = new DapOutputBuffer();
+  output.append("a".repeat(DAP_MAX_OUTPUT_BYTES - 1));
+  output.append("é");
+  output.append("!");
+  const expected = { discardedBytes: 2, text: `${"a".repeat(DAP_MAX_OUTPUT_BYTES - 3)}é!` };
+  expect(output.peek()).toEqual(expected);
+  expect(output.drain()).toEqual(expected);
+  expect(output.peek()).toEqual({ discardedBytes: 0, text: "" });
+});
+
 test("discarding half of a UTF-8 character discards the whole character", () => {
   const output = new DapOutputBuffer();
   const tail = "a".repeat(DAP_MAX_OUTPUT_BYTES - 1);

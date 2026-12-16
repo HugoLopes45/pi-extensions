@@ -99,7 +99,7 @@ export const DAP_TOOL_NAMESPACE = {
     "Desired Breakpoints set with hl_dap_set_breakpoints apply to the active Debug Session and to every later launch.",
     "hl_dap_launch, hl_dap_continue, hl_dap_next, hl_dap_step_in, and hl_dap_step_out wait until the Debuggee stops, exits, the execution timeout passes, or a steer message is queued for this session; after a timeout or such a steer yield the state is running (execution_wait_steered is true for a yield), so use hl_dap_status, hl_dap_pause, or hl_dap_stop.",
     "hl_dap_stack, hl_dap_variables, and hl_dap_evaluate need a stopped Debuggee. Stack Frame ids from hl_dap_stack feed hl_dap_variables and hl_dap_evaluate; a non-zero variables_reference lists child values with hl_dap_variables, and hl_dap_variables with frame_id lists expensive scopes such as Global without expanding them.",
-    "Each successful call drains unread Debuggee output. Text results are limited to 2,000 lines or 50 KB and save the complete result as a Result Spill when storage succeeds; script results carry complete data (a frame's expensive scopes stay unexpanded).",
+    "Status previews pending output. Stack and variables leave it untouched. Other successful calls consume it. Text over 2,000 lines or 50 KB spills to a file when possible; script results keep the requested page.",
     "A call that fails because of the Debug Session state returns the current state with an error field instead of throwing.",
     "With an adapter that declares Debug targets, worker threads and child processes are Child sessions of the same Debug Session. One stop is reported at a time, and hl_dap_stack, hl_dap_variables, hl_dap_evaluate, hl_dap_continue, and the step tools act on the target that stopped; when another target is already stopped, they report its stop at once. hl_dap_pause pauses every target.",
   ].join("\n"),
@@ -566,7 +566,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     ),
     defineTool<typeof DapStackParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("stack", "DAP stack"),
-      description: `List Stack Frames of the stopped Debuggee. Defaults to the stopped thread, start 0, and count 20. ${STATE_FAILURE}`,
+      description: `List Stack Frames of the stopped Debuggee. Defaults to the stopped thread, start 0, and count 20. start + count must not exceed 1000. ${STATE_FAILURE}`,
       exposure: "direct",
       annotations: READ_ONLY,
       parameters: DapStackParametersSchema,
@@ -584,7 +584,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     }),
     defineTool<typeof DapVariablesParametersSchema, DapToolRenderDetails | undefined>({
       ...dapToolCommon("variables", "DAP variables"),
-      description: `List variables of the stopped Debuggee. Exactly one of frame_id (the scopes of a Stack Frame; expensive scopes such as Global are listed but not expanded) or variables_reference (children of a value or of an unexpanded scope) is required, never both; start and count (default 100) page each list. ${STATE_FAILURE}`,
+      description: `List variables of the stopped Debuggee. Exactly one of frame_id (the scopes of a Stack Frame; expensive scopes such as Global are listed but not expanded) or variables_reference (children of a value or of an unexpanded scope) is required, never both; start and count (default 100) page each list. start + count must not exceed 1000. ${STATE_FAILURE}`,
       exposure: "direct",
       annotations: READ_ONLY,
       parameters: DapVariablesParametersSchema,
@@ -621,7 +621,7 @@ export function createDapTools(getRuntime: () => DapToolRuntime | undefined) {
     createNoParametersTool(
       "status",
       "DAP status",
-      "Report the Debug Session state and drain unread Debuggee output without changing the Debuggee.",
+      "Report session state and preview pending output and child failures without consuming them.",
       READ_ONLY,
       getRuntime,
     ),

@@ -143,6 +143,24 @@ describe("DAP tool family", () => {
     },
   );
 
+  test.each([
+    ["stack", { count: 1000 }],
+    ["variables", { frame_id: 0, count: 1000 }],
+  ] as const)("accepts a count of 1000 for hl_dap_%s", (operation, args) => {
+    const definition = tool(`hl_dap_${operation}`);
+    expect(Value.Check(definition.parameters, args)).toBe(true);
+    expect(definition.prepareArguments?.(args)).toEqual(args);
+  });
+
+  test.each([
+    ["stack", { count: 1001 }],
+    ["variables", { frame_id: 0, count: 1001 }],
+  ] as const)("rejects a count above 1000 for hl_dap_%s", (operation, args) => {
+    const definition = tool(`hl_dap_${operation}`);
+    expect(Value.Check(definition.parameters, args)).toBe(false);
+    expect(() => definition.prepareArguments?.(args)).toThrow("HL DAP: invalid tool arguments");
+  });
+
   test("keeps variables selector exclusivity inside the tool", () => {
     const variables = tool("hl_dap_variables");
     // The provider-facing object admits both selectors; the strict ingress parser does not.
