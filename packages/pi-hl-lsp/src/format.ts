@@ -182,6 +182,55 @@ export function formatCalls(
   };
 }
 
+// Use the selection (the name), not the start of the entire declaration, for references.
+export function touchedSymbols(response: unknown, lines: number[]): Static<typeof position>[] {
+  if (response === null) return [];
+  if (!Value.Check(Type.Array(Type.Unknown()), response)) throw unexpected("symbols");
+  let remaining = symbolLimit;
+  const changed = lines.toSorted((a, b) => a - b);
+  function visit(nodes: unknown[], depth: number): Static<typeof position>[] {
+    remaining -= nodes.length;
+    if (remaining < 0 || depth >= maxSymbolDepth) throw new Error("symbol limit exceeded");
+    return nodes.flatMap((item) => {
+      const symbol = Value.Check(symbolInformation, item)
+        ? {
+            range: item.location.range,
+            selectionRange: item.location.range,
+            children: undefined,
+          }
+        : checked(documentSymbol, item, "symbols");
+      const span = symbol.range;
+      if (!overlaps(changed, span)) return [];
+      return [
+        symbol.selectionRange.start,
+        ...(symbol.children?.length ? visit(symbol.children, depth + 1) : []),
+      ];
+    });
+  }
+  return visit(response, 0);
+}
+
+function overlaps(lines: number[], span: Static<typeof range>) {
+  let low = 0;
+  let high = lines.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const line = lines[mid];
+    if (line === undefined) return false;
+    if (line < span.start.line) low = mid + 1;
+    else if (line > span.end.line) high = mid;
+    else return true;
+  }
+  return false;
+}
+
+export function referenceFiles(response: unknown) {
+  if (response === null) return [];
+  return responseItems(response, "references").flatMap(
+    (item) => placeOf(item, "references").file ?? [],
+  );
+}
+
 export function formatSymbols(response: unknown): Formatted {
   if (response === null) return emptyResult();
   if (!Value.Check(Type.Array(Type.Unknown()), response)) throw unexpected("symbols");
@@ -429,8 +478,15 @@ function sourceText(
   cwd: string,
   sources: Map<string, string[] | undefined>,
 ): Rendered {
-  const text = sourceLine(place, cwd, sources);
-  if (text === undefined) return { text: "", truncated: false };
+  const file = readableFile(place, cwd);
+  const lines = file === undefined ? undefined : sources.get(file);
+  if (!lines) return { text: "", truncated: false };
+  const text = lines[place.line];
+  if (text === undefined || place.character > text.length)
+    return {
+      text: "[outside current text; index may be stale]",
+      truncated: false,
+    };
   const source = bounded(oneLine(text.trim()), sourceLimits);
   return { text: source.content, truncated: source.truncated };
 }
@@ -456,7 +512,10 @@ function renderWorkspaceSymbol(
   const head = `${symbolKindName(item.kind)} ${oneLine(item.name)}`;
   const { location } = item;
   if (!("range" in location))
-    return { text: `${head}  ${oneLine(uriPath(location.uri, cwd))}`, truncated: false };
+    return {
+      text: `${head}  ${oneLine(uriPath(location.uri, cwd))}`,
+      truncated: false,
+    };
   const place = renderPlace(
     namedPlace(
       toPlace(location.uri, location.range.start, "workspace_symbols"),

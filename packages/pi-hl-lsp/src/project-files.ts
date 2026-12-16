@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { isMissingFileError } from "pi-hl-utils/errors";
+import { errorCode, isMissingFileError } from "pi-hl-utils/errors";
 
 export function outside(base: string, path: string): boolean {
   const rel = relative(base, path);
@@ -36,8 +36,8 @@ export async function readManifest(path: string): Promise<string | undefined> {
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   ).catch((error: unknown) => {
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
-    if (isMissingFileError(error) || code === "ELOOP") return undefined;
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ELOOP") return undefined;
     throw error;
   });
   if (handle === undefined) return undefined;

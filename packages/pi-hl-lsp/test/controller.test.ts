@@ -72,6 +72,57 @@ async function controller(
   return { instance, file, spawnLog };
 }
 
+it("shares one delayed push without letting a cancelled reader discard the other", async () => {
+  const { instance, file, spawnLog } = await controller("slow-error-lines");
+  await writeFile(file, "ERROR\n");
+  const first = instance.query("diagnostics", file, undefined, AbortSignal.timeout(2400));
+  await vi.waitFor(async () => expect(await events(spawnLog)).toContain("pending diagnostics"));
+  const second = instance.query("diagnostics", file, undefined, AbortSignal.timeout(300));
+  await expect(second).rejects.toThrow("No settled diagnostics before the timeout");
+  await expect(first).resolves.toMatchObject({ diagnostics: [{ code: 2322 }] });
+});
+
+it("ends a superseded push wait instead of waiting for its deadline", async () => {
+  const { instance, file, spawnLog } = await controller("slow-error-lines");
+  const first = instance.query("diagnostics", file, undefined, AbortSignal.timeout(2000));
+  await vi.waitFor(async () => expect(await events(spawnLog)).toContain("pending diagnostics"));
+  await writeFile(file, "ERROR\n");
+  await Promise.all([
+    expect(first).rejects.toThrow("superseded"),
+    expect(instance.query("diagnostics", file)).resolves.toMatchObject({
+      diagnostics: [{ code: 2322 }],
+    }),
+  ]);
+});
+
+it("reads CR-only files at the server's line numbers", async () => {
+  const { instance, file } = await controller("type-navigation");
+  await writeFile(join(dirname(file), "impl.ts"), "one\rtwo\rvalue");
+  expect(await instance.query("implementation", file, { line: 1, column: 7 })).toMatchObject({
+    text: "impl.ts:3:1  value",
+  });
+});
+
+it("does not reopen a caller during a pre-edit scan", async () => {
+  const { instance, file, spawnLog } = await controller("caller-pull");
+  const caller = join(dirname(file), "caller.ts");
+  await writeFile(caller, "value();\n");
+  const pending = instance.beforeEdit(
+    file,
+    { content: "export {};\n" },
+    AbortSignal.timeout(4500),
+    10,
+  );
+  await vi.waitFor(async () => expect(await events(spawnLog)).toContain("checking caller"), {
+    timeout: 2500,
+  });
+  await expect(instance.query("diagnostics", caller)).rejects.toThrow("caller");
+  expect(await pending).toMatchObject({ files: [{ file }, { file: caller }] });
+  expect(await instance.query("diagnostics", caller)).toMatchObject({
+    outcome: "completed",
+  });
+});
+
 it("does not cache temporary rename diagnostics against disk text", async () => {
   const { instance, file } = await controller("rename-diverging");
   const other = join(dirname(file), "other.ts");

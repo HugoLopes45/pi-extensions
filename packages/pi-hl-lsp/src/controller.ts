@@ -37,6 +37,8 @@ import {
   formatLocations,
   formatSymbols,
   formatWorkspaceSymbols,
+  referenceFiles,
+  touchedSymbols,
   type LineReader,
 } from "./format.js";
 import { presetFor } from "./presets.js";
@@ -78,7 +80,7 @@ type Document = {
   text: string;
   version: number;
   observation: Observation | undefined;
-  waiting: ReturnType<typeof Promise.withResolvers<Observation>> | undefined;
+  waiting: Set<PromiseWithResolvers<Observation>>;
   // Pending settle or quiet timer; the next publication replaces it.
   timer: ReturnType<typeof setTimeout> | undefined;
   // Set when the previous document of this file settled empty and this document changed it.
@@ -98,6 +100,8 @@ type Instance = {
     published: Map<string, { text: string; edits: number; observation: Observation }>;
     pending: Map<string, unknown>;
     temporary: Set<string>;
+    callers: Map<string, Document>;
+    version: number;
     reads: number;
   };
 };
@@ -245,7 +249,7 @@ function settle(document: Document, observation: Observation): void {
   clearTimeout(document.timer);
   document.timer = undefined;
   document.observation = observation;
-  document.waiting?.resolve(observation);
+  for (const reader of document.waiting) reader.resolve(observation);
 }
 
 // A URI that is not a file: URL cannot match a document.
@@ -260,7 +264,7 @@ function fileOf(uri: string): string | undefined {
 async function diagnostics(document: Document, signal: AbortSignal): Promise<Observation> {
   if (document.observation) return document.observation;
   const waiting = Promise.withResolvers<Observation>();
-  document.waiting = waiting;
+  document.waiting.add(waiting);
   // No publication has followed a clean edit yet, so silence means the diagnostics are still empty.
   if (document.silenceMeansClean && document.timer === undefined)
     document.timer = setTimeout(() => settle(document, unchangedObservation()), QUIET_MS);
@@ -272,7 +276,7 @@ async function diagnostics(document: Document, signal: AbortSignal): Promise<Obs
     return await waiting.promise;
   } finally {
     signal.removeEventListener("abort", abort);
-    document.waiting = undefined;
+    document.waiting.delete(waiting);
   }
 }
 
@@ -283,7 +287,7 @@ function sourceLines(document: Document, cwd: string, signal: AbortSignal): Line
       const real = await realpath(file);
       if (outside(cwd, real) || !(await stat(real)).isFile()) return undefined;
       const text = real === document.file ? document.text : await snapshot(real, signal);
-      return text.split(/\r?\n/u);
+      return text.split(lineBreak);
     } catch {
       return undefined;
     }
@@ -337,6 +341,7 @@ function noteEdit(state: Instance["state"], previous: Document | undefined, file
 
 // The latest publication stays in the answer while the file has the text and edits it was published for.
 function knownObservation(state: Instance["state"], document: Document): Observation | undefined {
+  if (state.callers.has(document.file)) return document.observation;
   const retained = state.published.get(document.file);
   if (document.observation || !retained) return document.observation;
   const current =
@@ -596,42 +601,56 @@ async function callsResponse(
 
 // A changed file keeps the silence memory of its previous observation.
 function nextDocument(
-  route: SelectedRoute,
+  route: Pick<SelectedRoute, "file">,
   text: string,
-  previous: Document | undefined,
-  changing: boolean,
+  version: number,
+  previous?: Document,
 ): Document {
   return {
     file: route.file,
     uri: pathToFileURL(route.file).href,
     text,
-    version: (previous?.version ?? 0) + 1,
+    version,
     observation: undefined,
-    waiting: undefined,
+    waiting: new Set(),
     timer: undefined,
-    silenceMeansClean: changing && previous?.observation?.diagnostics.length === 0,
+    silenceMeansClean: previous?.observation?.diagnostics.length === 0,
   };
 }
 
 async function synchronize(
   instance: Instance,
-  route: SelectedRoute,
+  route: Pick<SelectedRoute, "file" | "language">,
   text: string,
   signal: AbortSignal,
   canChange: boolean,
 ): Promise<Document> {
+  if (instance.state.callers.has(route.file)) throw new Error("File is being checked as a caller");
   const previous = instance.state.document;
-  if (previous?.file === route.file && previous.text === text) return previous;
+  const sameFile = previous?.file === route.file;
+  if (sameFile && previous.text === text) return previous;
   noteEdit(instance.state, previous, route.file);
-  const changing = canChange && previous?.file === route.file;
-  if (previous && !changing)
-    await instance.client.notify(
-      "textDocument/didClose",
-      { textDocument: { uri: previous.uri } },
-      signal,
-    );
-  clearTimeout(previous?.timer);
-  const document = nextDocument(route, text, previous, changing);
+  const changing = canChange && sameFile;
+  if (previous && !changing) {
+    // Reserve the incoming URI while didClose yields to other diagnostic requests.
+    instance.state.temporary.add(route.file);
+    try {
+      await instance.client.notify(
+        "textDocument/didClose",
+        { textDocument: { uri: previous.uri } },
+        signal,
+      );
+    } finally {
+      instance.state.temporary.delete(route.file);
+    }
+  }
+  if (previous) releaseDocument(previous, new Error("Document superseded during diagnostics"));
+  const document = nextDocument(
+    route,
+    text,
+    ++instance.state.version,
+    changing ? previous : undefined,
+  );
   instance.state.document = document;
   await sendContent(instance, document, route.language, changing, signal);
   return document;
@@ -757,7 +776,7 @@ function instanceStatus({ client, root, state }: Instance): InstanceStatus {
           maxLines: 1,
         }).content
       : undefined,
-    openDocuments: state.document ? 1 : 0,
+    openDocuments: state.callers.size + (state.document ? 1 : 0),
     tools: state.initialization && supportedOperations(state.initialization.capabilities),
   };
 }
@@ -776,15 +795,20 @@ async function ready(instance: Instance, deadline: AbortSignal): Promise<Initial
 }
 
 // A disposed instance keeps no settle timer, and a query still waiting on that timer fails.
-function releaseDocument(instance: Instance): void {
-  const document = instance.state.document;
-  clearTimeout(document?.timer);
-  document?.waiting?.reject(new Error("LSP instance is closed"));
+function releaseDocument(document: Document, error: Error) {
+  clearTimeout(document.timer);
+  for (const reader of document.waiting) reader.reject(error);
+}
+
+function releaseDocuments(state: Instance["state"], error: Error): void {
+  if (state.document) releaseDocument(state.document, error);
+  for (const caller of state.callers.values()) releaseDocument(caller, error);
 }
 
 // Every cleanup must finish before the caller continues, even when another one fails first.
 async function disposeAll(instances: Instance[]): Promise<void> {
-  for (const instance of instances) releaseDocument(instance);
+  for (const instance of instances)
+    releaseDocuments(instance.state, new Error("LSP instance is closed"));
   const results = await Promise.allSettled(instances.map((instance) => instance.client.dispose()));
   const failure = results.find((result) => result.status === "rejected");
   if (failure) throw failure.reason;
@@ -803,6 +827,85 @@ async function unsynced(step: () => Promise<void>): Promise<string | undefined> 
 type Diagnostic = Observation["diagnostics"][number];
 
 type Baseline = Map<Diagnostic, { key: string; fromEnd: number }>;
+type Prior = { file: string; errors: Baseline; correlated: boolean };
+export type EditBaseline = {
+  files: Prior[];
+  notes: string[];
+};
+
+function priorFor({ file, errors, correlated, result }: Prior & { result: Observation }): Prior {
+  if (
+    (!correlated &&
+      result.evidence !== "settled_unversioned" &&
+      result.evidence !== "unchanged_empty") ||
+    errors.size !== result.reportedErrors
+  )
+    throw new Error("no reliable baseline");
+  return { file, errors, correlated };
+}
+
+const replacements = Type.Object({
+  edits: Type.Array(Type.Object({ oldText: Type.String({ minLength: 1 }) })),
+});
+const replacement = Type.Object({ content: Type.String() });
+
+function touchedLines(text: string, input: unknown) {
+  if (Value.Check(replacement, input)) {
+    const after = input.content.split(lineBreak);
+    return text.split(lineBreak).flatMap((line, i) => (line === after[i] ? [] : [i]));
+  }
+  if (!Value.Check(replacements, input)) return [];
+  const source = text.replaceAll("\r\n", "\n");
+  return input.edits.flatMap(({ oldText }) => {
+    const old = oldText.replaceAll("\r\n", "\n");
+    const start = source.indexOf(old);
+    if (start < 0 || source.lastIndexOf(old) !== start)
+      throw new Error("Cannot locate the exact edit");
+    const line = source.slice(0, start).split("\n").length - 1;
+    return old.split("\n").map((_, i) => line + i);
+  });
+}
+
+async function callerFiles(
+  instance: Instance,
+  document: Document,
+  lines: number[],
+  signal: AbortSignal,
+  limit: number,
+  budgetMs: number,
+) {
+  const capabilities = instance.state.initialization?.capabilities;
+  if (!capabilities?.documentSymbolProvider || !capabilities.referencesProvider)
+    throw new Error("server does not support symbols and references");
+  await instance.client.settled(signal, budgetMs);
+  const textDocument = { uri: document.uri };
+  const symbols = await instance.client.request(method.symbols, { textDocument }, signal);
+  const positions = touchedSymbols(symbols, lines);
+  const responses = await Promise.allSettled(
+    positions
+      .slice(0, limit)
+      .map(async (position) =>
+        referenceFiles(
+          await instance.client.request(
+            method.references,
+            { textDocument, position, context: { includeDeclaration: false } },
+            signal,
+          ),
+        ),
+      ),
+  );
+  const files = new Set<string>();
+  for (const response of responses) {
+    if (response.status === "rejected") continue;
+    for (const file of response.value)
+      if (file !== document.file && !outside(instance.root, file)) files.add(file);
+  }
+  return {
+    files: [...files],
+    omitted:
+      positions.length - responses.filter((response) => response.status === "fulfilled").length,
+  };
+}
 
 function errorLocations(diagnostics: Diagnostic[], text: string): Baseline {
   const locations: Baseline = new Map();
@@ -979,6 +1082,8 @@ export class LspController {
       published: new Map(),
       pending: new Map(),
       temporary: new Set(),
+      callers: new Map(),
+      version: 0,
       reads: 0,
     };
     const client = new LanguageServer(
@@ -986,19 +1091,20 @@ export class LspController {
       route.root,
       this.settings.timeoutMs,
       (value) => {
-        const document = state.document;
         if (!Value.Check(publication, value)) return;
         const file = fileOf(value.uri);
-        if (file !== undefined && file !== document?.file)
-          retainUnopened(state, file, route.root, value, this.lifetime.signal);
-        if (!document || file !== document.file) return;
+        if (file === undefined) return;
+        const document = state.callers.get(file) ?? state.document;
+        if (file !== document?.file)
+          return retainUnopened(state, file, route.root, value, this.lifetime.signal);
         const report = diagnosticResult(value, document.version);
         if (report.outcome === "superseded") return;
-        state.published.set(document.file, {
-          text: document.text,
-          edits: editsOf(state, document.file),
-          observation: settledObservation(report),
-        });
+        if (document === state.document)
+          state.published.set(document.file, {
+            text: document.text,
+            edits: editsOf(state, document.file),
+            observation: settledObservation(report),
+          });
         clearTimeout(document.timer);
         if (report.evidence === "revision_correlated") {
           settle(document, settledObservation(report));
@@ -1008,7 +1114,7 @@ export class LspController {
       },
       (error) => {
         state.failure = errorText(error);
-        state.document?.waiting?.reject(error);
+        releaseDocuments(state, error);
       },
     );
     const instance = {
@@ -1133,10 +1239,7 @@ export class LspController {
         ? undefined
         : resolvePosition(text, target);
     const instance = await this.instance(route, config, deadline);
-    // The progress wait ends early enough for the post-read edit check to run before the deadline.
-    const progress = AbortSignal.timeout(
-      Math.max(0, this.settings.timeoutMs - Math.max(250, Math.ceil(this.settings.timeoutMs / 10))),
-    );
+    const progress = this.progressDeadline();
     const result = await this.exchange(
       route,
       instance,
@@ -1152,21 +1255,184 @@ export class LspController {
     return result;
   }
 
-  /**
-   * The file's errors after an edit. A compared check keeps only the errors the previous check did
-   * not have; without one every error is kept. Undefined when no server is expected to check the file.
-   */
-  async newErrors(file: string, signal: AbortSignal): Promise<EditCheck | undefined> {
+  private async editSource(file: string, signal: AbortSignal) {
+    if (this.gate()) return;
+    const route = await resolveRoute(file, this.cwd, this.definitions);
+    if (route.outcome !== "completed") return;
+    const config = this.settings.servers[route.server];
+    if (!config) return;
+    const text = await snapshot(route.file, signal);
+    const instance = await this.instance(route, config, signal);
+    const { capabilities } = await ready(instance, signal);
+    const document = await synchronize(instance, route, text, signal, supportsChange(capabilities));
+    this.selected = { instance, document };
+    return { instance, document };
+  }
+
+  private async observe(
+    instance: Instance,
+    document: Document,
+    signal: AbortSignal,
+    progress = this.progressDeadline(),
+  ) {
+    const result = await diagnosticsObservation(instance, document, signal, progress);
+    if ((await snapshot(document.file, signal)) !== document.text)
+      throw new Error("File changed during diagnostics");
+    const errors = errorLocations(result.diagnostics, document.text);
+    return {
+      file: document.file,
+      errors,
+      correlated: result.evidence === "revision_correlated",
+      result,
+    };
+  }
+
+  // Keep the source open for didChange. Caller diagnostics share the same settling interval.
+  private async observeCaller(path: string, instance: Instance, signal: AbortSignal) {
+    const route = await resolveRoute(path, this.cwd, this.definitions);
+    if (
+      route.outcome !== "completed" ||
+      route.root !== instance.root ||
+      route.server !== instance.server ||
+      route.file !== path
+    )
+      throw new Error("caller is unavailable or outside the active server");
+    const text = await snapshot(path, signal);
+    const state = instance.state;
+    if (state.document?.file === path || state.callers.has(path) || state.temporary.has(path))
+      throw new Error("caller already open");
+    const document = nextDocument(route, text, ++state.version);
+    state.callers.set(path, document);
+    try {
+      await sendContent(instance, document, route.language, false, signal);
+      return await this.observe(instance, document, signal);
+    } finally {
+      try {
+        await instance.client.notify("textDocument/didClose", {
+          textDocument: { uri: document.uri },
+        });
+      } finally {
+        state.callers.delete(path);
+        clearTimeout(document.timer);
+      }
+    }
+  }
+
+  private async scanCallers(
+    instance: Instance,
+    document: Document,
+    input: unknown,
+    signal: AbortSignal,
+    limit: number,
+    batch: EditBaseline,
+  ) {
+    const lines = touchedLines(document.text, input);
+    if (!lines.length) return;
+    const { files, omitted } = await callerFiles(
+      instance,
+      document,
+      lines,
+      signal,
+      limit,
+      this.halfTimeoutMs,
+    );
+    if (omitted) batch.notes.push(`hl-lsp: references omitted for ${omitted} more symbols`);
+    const candidates = files.slice(0, limit - 1);
+    if (files.length > candidates.length)
+      batch.notes.push(
+        `hl-lsp: ${files.length - candidates.length} more caller files were not checked`,
+      );
+    const callers = await Promise.allSettled(
+      candidates.map(async (path) => priorFor(await this.observeCaller(path, instance, signal))),
+    );
+    for (const caller of callers) if (caller.status === "fulfilled") batch.files.push(caller.value);
+    const failed = callers.find((caller) => caller.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+
+  async beforeEdit(
+    file: string,
+    input: unknown,
+    signal: AbortSignal,
+    limit: number,
+  ): Promise<EditBaseline | undefined> {
+    const deadline = this.deadlineFor(signal);
+    const progress = this.progressDeadline();
+    const source = await this.editSource(file, deadline);
+    if (!source) return;
+    const { instance, document } = source;
+    const batch: EditBaseline = { files: [], notes: [] };
+    const [primary] = await Promise.allSettled([
+      this.observe(instance, document, deadline, progress),
+      this.scanCallers(instance, document, input, deadline, limit, batch).catch(
+        (error: unknown) => {
+          const reason = deadline.aborted ? "timeout" : errorText(error);
+          batch.notes.push(
+            `hl-lsp: caller checks incomplete: ${bounded(reason, { maxBytes: 512, maxLines: 1 }).content}`,
+          );
+        },
+      ),
+    ]);
+    if (!this.current(instance, document)) throw new Error("Source changed during caller checks");
+    if (primary.status === "rejected") throw primary.reason;
+    if (primary.value.result.evidence === "server_busy") return;
+    batch.files.unshift(priorFor(primary.value));
+    this.rememberBaseline(primary.value.file, primary.value.errors);
+    return batch;
+  }
+
+  async afterEdit(file: string, signal: AbortSignal, batch: EditBaseline) {
+    const deadline = this.deadlineFor(signal);
+    const source = await this.editSource(file, deadline);
+    if (!source) return [];
+    const { instance, document } = source;
+    return Promise.all(
+      batch.files.map(async (prior, i) => {
+        try {
+          const current = await (i === 0
+            ? this.observe(instance, document, deadline)
+            : this.observeCaller(prior.file, instance, deadline));
+          if (!this.current(instance, document) || prior.file !== current.file)
+            throw new Error("Document changed during checks");
+          if (i === 0) this.rememberBaseline(current.file, current.errors);
+          return {
+            file: prior.file,
+            check: this.compare(current.result, prior.errors, current.errors, prior),
+          };
+        } catch (error) {
+          return {
+            file: prior.file,
+            check: { outcome: "unchecked" as const, reason: errorText(error) },
+          };
+        }
+      }),
+    );
+  }
+
+  async newErrors(
+    file: string,
+    signal: AbortSignal,
+    useCachedBaseline = true,
+  ): Promise<EditCheck | undefined> {
     if (this.gate()) return undefined;
     const route = await resolveRoute(file, this.cwd, this.definitions);
     if (route.outcome !== "completed") return undefined;
-    const before = this.baseline.get(route.file);
+    const before = useCachedBaseline ? this.baseline.get(route.file) : undefined;
     const result = await this.query("diagnostics", file, undefined, signal);
     if (!("diagnostics" in result))
       return {
         outcome: "unchecked",
         reason: "reason" in result ? result.reason : "no diagnostics returned",
       };
+    return this.compare(result, before, this.baseline.get(route.file));
+  }
+
+  private compare(
+    result: Observation,
+    before: Baseline | undefined,
+    after: Baseline | undefined,
+    prior?: Prior,
+  ): EditCheck {
     if (result.evidence === "server_busy")
       return { outcome: "unchecked", reason: "the server is still busy" };
     if (result.evidence === "unchanged_empty")
@@ -1180,14 +1446,17 @@ export class LspController {
         outcome: "unchecked",
         reason: "the server reported more errors than are compared",
       };
-    const errors = addedErrors(shown, before, this.baseline.get(route.file));
+    const errors = addedErrors(shown, before, after);
     // An unversioned list can precede the type check, so only a new error in it is evidence.
     if (result.evidence === "settled_unversioned" && errors.length === 0)
       return {
         outcome: "unchecked",
         reason: "the server gave no version, so its errors may still arrive",
       };
-    return { outcome: "checked", compared: before !== undefined, errors };
+    const compared =
+      before !== undefined &&
+      (!prior || (prior.correlated && result.evidence === "revision_correlated"));
+    return { outcome: "checked", compared, errors };
   }
 
   // Ask the server to bind each additional edit to the exact text held under Pi's mutation queue.
@@ -1386,6 +1655,12 @@ export class LspController {
   // AbortSignal.timeout throws on a fractional delay, and an odd timeoutMs is valid.
   private get halfTimeoutMs(): number {
     return Math.floor(this.settings.timeoutMs / 2);
+  }
+
+  private progressDeadline() {
+    return AbortSignal.timeout(
+      Math.max(0, this.settings.timeoutMs - Math.max(250, Math.ceil(this.settings.timeoutMs / 10))),
+    );
   }
 
   private deadlineFor(signal?: AbortSignal): AbortSignal {
