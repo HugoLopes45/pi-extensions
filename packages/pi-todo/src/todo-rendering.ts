@@ -24,12 +24,12 @@ export function line(task: Task) {
 export function acknowledgement(tasks: Task[], action: string) {
   const [first, second] = tasks;
   const last = tasks.at(-1);
+  const expanded = tasks.map(line).join("\n");
   if (action === "add" && first && second && last && tasks.length > 2)
-    return `${line(first)}\n${second.id}-${last.id} pending`;
-  const text = tasks.map(line).join("\n");
-  if (text.length <= 2048) return text;
+    return { text: `${line(first)}\n${second.id}-${last.id} pending`, expanded };
+  if (expanded.length <= 2048) return { text: expanded };
   const active = tasks.find((t) => t.status === "active");
-  return `Updated ${tasks.length} tasks.` + (active ? "\n" + line(active) : "");
+  return { text: `Updated ${tasks.length} tasks.` + (active ? "\n" + line(active) : ""), expanded };
 }
 
 export function page(tasks: Task[], offset = 0, history = false) {
@@ -86,6 +86,7 @@ export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<numb
     };
 
     function renderFrame(width: number, height: number, focus: Task) {
+      const compact = width < 60 || height < 18;
       const row = (task: Task) => {
         const mark = statusMark(theme, marks[task.status]);
         const title = task.status === "active" ? theme.bold(task.title) : task.title;
@@ -94,10 +95,11 @@ export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<numb
           " " +
           theme.fg("dim", "#" + task.id) +
           " " +
+          (compact && task.phase ? `[${task.phase}] ` : "") +
           joinInline(theme, [title, task.reason])
         );
       };
-      if (width < 60 || height < 18) {
+      if (compact) {
         const issues = compactIssues(theme, failed, blocked);
         const current = focus.status === "active" ? row(focus) : "/todo";
         return [truncateToWidth(joinInline(theme, [issues || count, current]), width)];

@@ -17,7 +17,7 @@ Ask Pi for the work itself. The model can start a plan without a command. If it 
 ## Why pi-todo
 
 - Add a batch with an optional phase. Update one task without rewriting the plan.
-- See tasks grouped by phase above the editor. The preview prioritizes the current task and its successor. Small terminals show one line.
+- See tasks grouped by phase above the editor. The preview prioritizes the current task and its successor. Small terminals show the active phase inline after the task ID.
 - Distinguish a failed attempt from a blocked task. The preview disappears when no work remains.
 
 ## Quick start
@@ -39,7 +39,9 @@ Use Node.js 22.19 or later and Pi 1.9.0 or later.
 
 ## How it works
 
-Pi gives the model one tool, `todo`, and suggests using it for requested checklists or three or more meaningful steps. The model decides when to use it. Expand a tool call to see its details. Errors stay visible.
+Pi gives the model one tool, `todo`, and suggests using it for requested checklists or three or more meaningful steps. The model decides when to use it. Expand a grouped change to see all its original titles, even after later edits. The model still receives the compact reply. Errors stay visible.
+
+When a user request finishes, the interactive UI reports actionable, failed and blocked tasks without starting another turn. It shows the next active ID and title when available. It stays silent when all tasks are closed.
 
 If a request starts without open tasks, Pi can send one hidden reminder per branch. It waits for three rounds with at least one successful tool call each. Parallel calls count as one round. Using `todo` suppresses the reminder for that request. The reminder does not start a turn or force a plan.
 
