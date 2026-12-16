@@ -1,0 +1,58 @@
+{
+  "name": "@hugolopes45/pi-goal",
+  "version": "0.2.0",
+  "description": "Keep Pi working toward a bounded goal with evidence for each deliverable.",
+  "keywords": [
+    "goal",
+    "pi-extension",
+    "pi-package"
+  ],
+  "homepage": "https://github.com/HugoLopes45/pi-extensions/tree/main/packages/pi-goal#readme",
+  "bugs": {
+    "url": "https://github.com/HugoLopes45/pi-extensions/issues"
+  },
+  "license": "MIT",
+  "author": "Hugo Lopes (https://github.com/HugoLopes45)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HugoLopes45/pi-extensions.git",
+    "directory": "packages/pi-goal"
+  },
+  "files": [
+    "extensions",
+    "src",
+    "CHANGELOG.md"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "check": "tsc --noEmit && vitest --run",
+    "prepublishOnly": "npm run check"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.9.0",
+    "@earendil-works/pi-coding-agent": "^1.9.0",
+    "@earendil-works/pi-tui": "^1.9.0",
+    "@types/node": "^26.6.11",
+    "typebox": "^1.4.3",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "pi": ">=1.9.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  }
+}

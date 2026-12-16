@@ -2,6 +2,13 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 0.1.7
+
+### Patch Changes
+
+- Distinguish automatic reviews, consultations and pauses in the footer. Avoid collecting session statistics for footer updates and preparing tool results outside the context budget.
+- Keep automatic Reviews active when a consultation times out, reserve the final 30 seconds for an answer and show where the consultation timed out.
+
 ## 0.1.6
 
 ### Patch Changes

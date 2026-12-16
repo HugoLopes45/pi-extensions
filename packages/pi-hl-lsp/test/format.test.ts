@@ -171,6 +171,28 @@ it("caps locations at 50 and reports the rest", async () => {
   });
 });
 
+it("flags references outside the current text without guessing about unreadable files", async () => {
+  const result = await formatLocations(
+    [
+      location("file:///repo/src/a.ts", 0, 3),
+      location("file:///repo/src/a.ts", 0, 4),
+      location("file:///repo/src/a.ts", 0, 5),
+      location("file:///repo/src/a.ts", 1, 0),
+      location("file:///elsewhere/b.ts", 9, 0),
+    ],
+    cwd,
+    async () => ["𐐀.x"],
+    "references",
+  );
+  expect(result.text.split("\n")).toEqual([
+    "src/a.ts:1:4  𐐀.x",
+    "src/a.ts:1:5  𐐀.x",
+    "src/a.ts:1:6  [outside current text; index may be stale]",
+    "src/a.ts:2:1  [outside current text; index may be stale]",
+    "/elsewhere/b.ts:10:1",
+  ]);
+});
+
 it("reads each distinct file once", async () => {
   const reader = vi.fn<LineReader>(async () => ["x", "y"]);
   const result = await formatLocations(
@@ -424,11 +446,20 @@ it("prints a workspace symbol without a range as its path", async () => {
 
 it("keeps a workspace symbol without a range on one line when its path holds a line break", async () => {
   const result = await formatWorkspaceSymbols(
-    [{ name: "Server", kind: 5, location: { uri: "file:///repo/src/a%0Aerror.ts" } }],
+    [
+      {
+        name: "Server",
+        kind: 5,
+        location: { uri: "file:///repo/src/a%0Aerror.ts" },
+      },
+    ],
     cwd,
     readSource,
   );
-  expect(result).toEqual({ text: "class Server  src/a error.ts", truncated: false });
+  expect(result).toEqual({
+    text: "class Server  src/a error.ts",
+    truncated: false,
+  });
 });
 
 it("caps workspace symbols at 50 and reports the other 10", async () => {

@@ -114,6 +114,10 @@ const navigationModes = new Set<string | undefined>([
 ]);
 // Pull modes advertise a static diagnosticProvider; pull-dynamic registers the method after initialized.
 const staticPullModes = new Set<string | undefined>([
+  "caller-pull",
+  "caller-mixed",
+  "pull-incomplete-sibling",
+  "pull-truncated-sibling",
   "pull-static",
   "pull-and-push",
   "pull-duplicate",
@@ -236,10 +240,68 @@ function fileOperations() {
 function codeActions() {
   return codeActionModes.has(mode) ? { codeActionProvider: { resolveProvider: true } } : {};
 }
+const callers = mode?.startsWith("caller-");
+let changedSource = false;
+function callerFindings(uri: string) {
+  if (mode === "caller-pull" && !changedSource) return [];
+  if (!uri.endsWith("/caller.ts") && !uri.endsWith("/more7.ts")) return [];
+  const source = readFileSync(new URL("index.ts", uri), "utf8");
+  return source.includes("value = 1") && !source.includes("export {};") ? [] : [finding(2554)];
+}
+connection.onRequest("textDocument/documentSymbol", () =>
+  mode === "caller-large" || mode === "caller-context" || mode === "caller-body"
+    ? Array.from({ length: mode === "caller-large" ? 201 : 13 }, (_, line) => ({
+        name: "x",
+        kind: 14,
+        range:
+          mode === "caller-body" && line === 0
+            ? { start: span(0, 6).start, end: span(2, 6).end }
+            : span(line, 6),
+        selectionRange: span(line, 6),
+      })).filter((_, line) => mode !== "caller-body" || line === 0 || line >= 3)
+    : [
+        {
+          name: "value",
+          kind: 12,
+          range: span(mode === "caller-marker" ? 1 : 0, 6),
+          selectionRange: span(mode === "caller-marker" ? 1 : 0, 6),
+          children: [
+            {
+              name: "n",
+              kind: 13,
+              range: span(0, 12),
+              selectionRange: span(0, 12),
+            },
+          ],
+        },
+      ],
+);
+const targetLine = mode === "caller-context" ? 12 : mode === "caller-body" ? 0 : undefined;
+const childReferences = Promise.withResolvers<void>();
+connection.onRequest("textDocument/references", async (params: unknown) => {
+  if (!Value.Check(textDocumentPosition, params)) throw new Error("Invalid reference request");
+  if (params.position.character === 12) {
+    childReferences.resolve();
+    return [];
+  }
+  if (mode === "caller-push") log("references");
+  if (targetLine !== undefined && params.position.line !== targetLine) return [];
+  if (mode === "caller-batched") await childReferences.promise;
+  if (params.position.character !== 6) throw new Error("Wrong reference position");
+  return [
+    "caller.ts",
+    "caller.ts",
+    ...(openText.get(params.textDocument.uri)?.includes("fanout")
+      ? Array.from({ length: 10 }, (_, i) => `more${i}.ts`)
+      : []),
+  ].map((name) => location(new URL(name, params.textDocument.uri).href, 0, 0));
+});
 function capabilities() {
   return {
     textDocumentSync: mode === "sync-open-close" ? { openClose: true, change: 0 } : 1,
     hoverProvider: true,
+    documentSymbolProvider: callers,
+    referencesProvider: callers,
     ...(navigationModes.has(mode) ? { definitionProvider: true } : {}),
     ...(staticPullModes.has(mode) ? { diagnosticProvider: true } : {}),
     ...(typeNavigationModes.has(mode)
@@ -657,6 +719,13 @@ function reportedFindings(value: unknown): object[] {
 }
 // Modes whose publication carries the document version, so an empty list proves a clean file, and the code each mode reports.
 const versionedModes = new Set<string | undefined>([
+  "caller-push",
+  "caller-silent-change",
+  "caller-context",
+  "caller-body",
+  "caller-marker",
+  "caller-batched",
+  "caller-large",
   "versioned",
   "rename-responsive",
   "rename-errors",
@@ -745,7 +814,11 @@ function silent(uri: string, changed: boolean): boolean {
     publishedUris.add(uri);
     return false;
   }
-  return silentModes.has(mode) || (mode === "dedupe-empty" && changed);
+  return (
+    mode === "caller-pull" ||
+    silentModes.has(mode) ||
+    (changed && (mode === "dedupe-empty" || mode === "caller-silent-change"))
+  );
 }
 // `changed` marks didChange; dedupe-empty stays silent for it, as cli.mjs:21942 does.
 async function publishDiagnostics(value: unknown, changed: boolean) {
@@ -755,7 +828,10 @@ async function publishDiagnostics(value: unknown, changed: boolean) {
   if (Value.Check(openedText, value)) openText.set(uri, value.textDocument.text);
   synchronized = uri;
   if (silent(uri, changed)) return;
-  if (mode === "slow-error-lines") await delay(1000);
+  if (mode === "slow-error-lines") {
+    log("pending diagnostics");
+    await delay(1000);
+  }
   if (mode === "staged") {
     await connection.sendNotification("textDocument/publishDiagnostics", {
       uri,
@@ -771,7 +847,7 @@ async function publishDiagnostics(value: unknown, changed: boolean) {
   await connection.sendNotification("textDocument/publishDiagnostics", {
     uri: mode === "encoded-uri" ? uri.replaceAll("@", "%40") : uri,
     ...(versionedModes.has(mode) || syncLog ? { version } : {}),
-    diagnostics: reportedFindings(value),
+    diagnostics: callers ? callerFindings(uri) : reportedFindings(value),
   });
 }
 // Late loading starts on didOpen, as typescript-language-server does, so the first query precedes its first progress.
@@ -855,6 +931,10 @@ function publishAfterOpen(value: unknown) {
       });
     }, 300);
     setTimeout(() => {
+      void connection.sendRequest("workspace/diagnostic/refresh");
+    }, 1800);
+    setTimeout(() => {
+      log("idle");
       void connection.sendNotification("$/progress", {
         token: "index",
         value: { kind: "end" },
@@ -933,10 +1013,11 @@ function publishAfterLoad(uri: string, version: number) {
   // Progress reports without a begin keep arriving, so the server is never quiet and holds no token.
   if (mode === "pull-progress-chatter")
     setInterval(() => {
-      void connection.sendNotification("$/progress", {
-        token: "chatter",
-        value: { kind: "report", message: "working" },
-      });
+      for (let i = 0; i < 50; i++)
+        void connection.sendNotification("$/progress", {
+          token: "chatter",
+          value: { kind: "report", message: "working" },
+        });
     }, 200);
 }
 connection.onNotification("textDocument/didOpen", async (value: unknown) => {
@@ -968,6 +1049,8 @@ connection.onNotification("textDocument/didOpen", async (value: unknown) => {
 });
 connection.onNotification("textDocument/didChange", async (value: unknown) => {
   if (syncLog && Value.Check(opened, value)) log(`didChange ${value.textDocument.version}`);
+  if (Value.Check(opened, value) && value.textDocument.uri.endsWith("/index.ts"))
+    changedSource = true;
   await publishDiagnostics(value, true);
 });
 connection.onNotification("textDocument/didClose", (value: unknown) => {
@@ -1000,6 +1083,29 @@ const firstPullEmptyModes = new Set<string | undefined>([
 let pulls = 0;
 connection.onRequest("textDocument/diagnostic", (params: unknown): object => {
   if (!Value.Check(textDocumentUri, params)) throw new Error("Invalid pull fixture request");
+  if (mode === "pull-truncated-sibling") {
+    pulls++;
+    return {
+      kind: "full",
+      items: pulls <= 2 ? [] : [{ ...finding(2322), message: "x".repeat(600) + pulls }],
+    };
+  }
+  if (mode === "pull-incomplete-sibling") {
+    pulls++;
+    const count = pulls === 1 ? 0 : pulls === 2 ? 100 : 1;
+    return {
+      kind: "full",
+      items: Array.from({ length: count }, (_, i) => finding(2322 + i)),
+    };
+  }
+  if (mode === "caller-mixed") return { kind: "full", items: [] };
+  if (mode === "caller-pull") {
+    if (params.textDocument.uri.endsWith("/caller.ts")) log("checking caller");
+    return { kind: "full", items: callerFindings(params.textDocument.uri) };
+  }
+  return pullReport();
+});
+function pullReport() {
   pulls += 1;
   log("pull");
   if (mode === "pull-error") throw new rpc.ResponseError(-32603, "pull failed");
@@ -1012,7 +1118,7 @@ connection.onRequest("textDocument/diagnostic", (params: unknown): object => {
   if (firstPullEmptyModes.has(mode) && pulls === 1) return { kind: "full", items: [] };
   const code = pulledCodes.get(mode);
   return { kind: "full", items: code === undefined ? [] : [finding(code)] };
-});
+}
 // Each method is a standard server request; the fixture publishes the reply or error code for each.
 const serverRequests = new Map<string, unknown>([
   ["window/workDoneProgress/create", { token: "t" }],

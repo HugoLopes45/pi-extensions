@@ -94,6 +94,25 @@ async function renameTask(
   }
 }
 
+function unfinished(tasks: Iterable<Task>) {
+  let active: Task | undefined;
+  let remaining = 0;
+  let failed = 0;
+  let blocked = 0;
+  for (const task of tasks) {
+    if (task.status === "active") active = task;
+    if (actionable(task)) remaining++;
+    else if (task.status === "failed") failed++;
+    else if (task.status === "blocked") blocked++;
+  }
+  if (remaining + failed + blocked === 0) return;
+  const counts = Object.entries({ actionable: remaining, failed, blocked })
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${count} ${label}`);
+  const next = active ? ` Next: #${active.id} ${active.title}` : "";
+  return { text: counts.join(", ") + "." + next, warning: remaining + failed > 0 };
+}
+
 export default function todo(pi: ExtensionAPI) {
   const tasks = new Map<number, Task>();
   let valid = true;
@@ -114,7 +133,9 @@ export default function todo(pi: ExtensionAPI) {
   pi.on("session_tree", restore);
 
   let cycle: { roundsLeft: number; edits: number; nudges: number } | undefined;
+  let completed = false;
   pi.on("before_agent_start", (event) => {
+    completed = false;
     cycle =
       event.messageType === "user" && valid
         ? {
@@ -124,17 +145,25 @@ export default function todo(pi: ExtensionAPI) {
           }
         : undefined;
   });
+  pi.on("context_with_system", (event) => {
+    // Pi renders details locally but also includes them in provider requests.
+    for (const [index, message] of event.messages.entries()) {
+      if (message.role !== "toolResult" || message.toolName !== "todo") continue;
+      const details = message.details;
+      if (details && typeof details === "object" && "expanded" in details) {
+        const { expanded: _, ...rest } = details;
+        event.messages[index] = { ...message, details: rest };
+      }
+    }
+    return { messages: event.messages };
+  });
   pi.on("tool_result", (event) => {
     if (cycle && !event.isError && ["edit", "write", "ast_edit"].includes(event.toolName))
       cycle.edits++;
   });
   pi.on("turn_end", (event, ctx) => {
-    if (
-      !cycle ||
-      event.outcome !== "completed" ||
-      !event.toolResults.some((result) => !result.isError)
-    )
-      return;
+    completed = event.outcome === "completed";
+    if (!cycle || !completed || !event.toolResults.some((result) => !result.isError)) return;
     if (cycle.roundsLeft) {
       if (--cycle.roundsLeft) return;
       return planningReminder(event, ctx);
@@ -150,6 +179,19 @@ export default function todo(pi: ExtensionAPI) {
       "hl-todo-progress",
       `Actionable tasks still open: ${work.length}. If verified, use todo {"action":"done","id":${active.id}} alongside your next action.\n${work.slice(0, 2).map(line).join("\n")}`,
     );
+  });
+  pi.on("agent_settled", (event, ctx) => {
+    if (
+      !cycle ||
+      !completed ||
+      event.aborted ||
+      !ctx.hasUI ||
+      !pi.getActiveTools().includes("todo")
+    )
+      return;
+    const summary = unfinished(tasks.values());
+    if (summary)
+      ctx.ui.notify(noticeText("Todo", summary.text), summary.warning ? "warning" : "info");
   });
   function planningReminder(event: TurnEndEvent, ctx: ExtensionContext) {
     if (!pi.getActiveTools().includes("todo")) return;
@@ -177,7 +219,7 @@ export default function todo(pi: ExtensionAPI) {
     if (cycle) cycle.roundsLeft = 0;
     if (args.action === "list") {
       if (cycle) cycle.edits = 0;
-      return page(result, args.offset, args.history);
+      return { ...page(result, args.offset, args.history), expanded: undefined };
     }
     const changed = result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
     if (changed.length) {
@@ -187,7 +229,7 @@ export default function todo(pi: ExtensionAPI) {
       show(ctx, key, tasks);
     }
     return {
-      text: acknowledgement(result, args.action),
+      ...acknowledgement(result, args.action),
       data: { tasks: result },
     };
   }
@@ -243,7 +285,7 @@ export default function todo(pi: ExtensionAPI) {
     }
     return args;
   }
-  const tool = defineTool({
+  const tool = defineTool<typeof parameters, { expanded?: string }>({
     name: "todo",
     label: "Todo",
     promptSnippet: "Track multi-step work",
@@ -271,17 +313,18 @@ export default function todo(pi: ExtensionAPI) {
     renderResult(result, options, _theme, ctx) {
       if (!options.expanded && !ctx.isError) return new Container();
       return new Text(
-        result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
+        (!ctx.isError && result.details?.expanded) ||
+          result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
         0,
         0,
       );
     },
     async execute(_callId, args, signal, _onUpdate, ctx) {
       signal?.throwIfAborted();
-      const { text, data } = apply(args, ctx);
+      const { text, data, expanded } = apply(args, ctx);
       return {
         content: [{ type: "text", text }],
-        details: {},
+        details: expanded ? { expanded } : {},
         structuredContent: structuredClone(data),
       };
     },

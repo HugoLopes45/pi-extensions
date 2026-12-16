@@ -20,7 +20,7 @@ pi install npm:pi-hl-lsp
 
 ## Quick start
 
-1. Install the package with Pi 1.5.2 or later and Node.js 22.19 or later.
+1. Install the package with Pi 1.9.0 or later and Node.js 22.19 or later.
 2. Open a trusted project, run `/hl-lsp-setup`, and select a language server you trust.
 3. Open `/hl-lsp` to review settings. Enable LSP and allow project execution only if you trust the server and project.
 4. Ask Pi for the definition of a symbol in a source file. Use `hl_lsp_status` to inspect the server.
@@ -60,7 +60,11 @@ If no result settles before the request deadline, the tool fails with `No settle
 
 Natural model requests can receive one transient summary of the latest settled observation. The summary includes its `evidence`. The extension rereads the file first. Automatic summaries exclude diagnostic prose.
 
-Files synchronize on explicit semantic requests. After a successful `edit` or `write` tool call, the extension checks the edited file once, for at most 3 seconds, and appends the errors that the change introduced to the tool result. Files changed through `bash` are not checked. After an edit tool of this extension, each changed file is checked in turn, at most 10 files; a note counts the others. Errors are compared with the last settled observation of the same file. Matching uses the code, message, diagnostic span and position. An unchanged span can shift when lines are inserted or removed above it. Identical spans and simultaneous edits above and below an error can make the comparison ambiguous. Without one, the note says that the errors may be older. A check that does not finish says `<file> was not checked for errors: <reason>`, for example `the server reported more errors than are compared` or `the server is still busy`. A server that sends nothing when its diagnostics stay the same and offers no pull gives `the server reported nothing after the edit` for each clean edit of a clean file: in local runs, typescript-language-server did this for each such edit (10 of 10 through the edit tool). An empty list without a version is not evidence either, because such a server can send the type errors later (up to 1410 ms later in a loaded local run), so it gives `the server gave no version, so its errors may still arrive`. Edits trigger no other analysis. The extension never executes server-requested commands.
+Before Pi runs `edit` or `write`, the extension checks the existing file. After success, it checks the saved text after any formatting. Each phase has one 3-second diagnostic budget. Pi pairs observations by tool call ID and discards them when the call ends. Overlapping calls and unversioned results cannot establish which edit introduced an error. Without a reliable comparison, findings are not labeled new. Overlapping edits share pending push diagnostics, but each reader can cancel independently. Pi suppresses identical error lists for the same file only while calls overlap.
+
+When the server supports document symbols and references, Pi also checks direct references to touched declarations. It inspects up to 200 symbols, requests references for up to 10 and checks at most 9 other files in the same project and server. The edited file takes priority. Missing capabilities, timeouts and omitted callers can leave coverage incomplete. These checks do not certify the workspace. Files changed through `bash` are not checked.
+
+After an edit tool of this extension, each changed file is checked in turn, at most 10 files; a note counts the others. Those checks use the last settled observation of the same file. Matching uses the code, message, diagnostic span and position. An unchanged span can shift when lines are inserted or removed above it. Identical spans and simultaneous edits above and below an error can make the comparison ambiguous. A check that does not finish says `<file> was not checked for errors: <reason>`, for example `the server reported more errors than are compared` or `the server is still busy`. A server that sends nothing when its diagnostics stay the same and offers no pull gives `the server reported nothing after the edit` for each clean edit of a clean file: in local runs, typescript-language-server did this for each such edit (10 of 10 through the edit tool). An empty list without a version is not evidence either, because such a server can send the type errors later (up to 1410 ms later in a loaded local run), so it gives `the server gave no version, so its errors may still arrive`. The extension never executes server-requested commands.
 
 ## Output
 
@@ -72,7 +76,7 @@ Locations print as `path:line:col`, 1-based, followed by two spaces and the trim
 
 Outcomes other than `completed` and `partial` set `isError: true`.
 
-Output is capped. Hover is limited to 8 KiB and 100 lines. Other bodies are limited to 16 KiB and 250 lines. Output lists at most 50 locations after de-duplication, 200 symbol lines and 20 diagnostics. Omitted items end with `... N more`.
+Output is capped. Hover is limited to 8 KiB and 100 lines. Other bodies are limited to 16 KiB and 250 lines. If a location falls outside the current text of a readable project file, the result warns that the index may be stale. Output lists at most 50 locations after de-duplication, 200 symbol lines and 20 diagnostics. Omitted items end with `... N more`.
 
 ## Configuration
 
