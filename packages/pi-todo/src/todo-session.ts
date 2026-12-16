@@ -1,9 +1,11 @@
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
+// Fable rejects Unicode properties and Codex rejects look-ahead.
+const spaces = "\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000\\ufeff";
+const forbidden = "\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029";
 const titleSchema = Type.String({
-  // Codex disallows look-ahead. Match leading spaces, then require a nonblank character.
-  pattern: "^[\\p{Zs}\\uFEFF]*[^\\p{Cc}\\p{Z}\\uFEFF][^\\p{Cc}\\p{Zl}\\p{Zp}]*$",
+  pattern: `^[${spaces}]*[^${spaces}${forbidden}][^${forbidden}]*$`,
   maxLength: 160,
 });
 export const invalidTitle = "Provide a single-line title (1-160 characters).";
