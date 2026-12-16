@@ -2,6 +2,13 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 0.4.7
+
+### Patch Changes
+
+- Speed up context cleanup and avoid formatting recall matches outside the requested page.
+- Show earlier recall results after other search matches and link handoff notes to the first and last eligible user messages leaving the context window.
+
 ## 0.4.6
 
 ### Patch Changes

@@ -1,5 +1,23 @@
 # pi-hl-lsp
 
+## 1.0.0
+
+### Major Changes
+
+- Protect concurrent saves, identify recoverable backups after interruptions and improve error comparisons. Edits now require hard links. Cross-file symbol renames check unversioned edits in temporary buffers. File moves and code actions require versions for additional files.
+
+### Minor Changes
+
+- Require Pi 1.9.0 or later. Check the edited file and direct callers before and after Pi edits and writes. Run bounded caller checks concurrently and report incomplete or uncertain comparisons without attributing them to the edit.
+
+### Patch Changes
+
+- Continue checking interrupted edits when another Pi session finishes an edit during startup.
+- Format and check the file Pi actually edits or writes, not a similarly named file with a literal `@` prefix or Unicode space.
+- Reuse the diagnostic quiet timer during bursts of server activity and release it when the wait ends.
+- Prioritize edited declarations when checking direct callers. Skip reference lookups for plain header comments on otherwise unchanged JavaScript, TypeScript and Python files.
+- Cancel queued edits before they write and retain original files for late editor saves. Review the recovery directory before clearing any of its 256 batches.
+
 ## 0.1.2
 
 ### Patch Changes
