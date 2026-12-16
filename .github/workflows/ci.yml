@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PI_OFFLINE: "1"
+
 concurrency:
   group: ci-${{ github.ref }}
   # A run on main can publish, so only pull request runs are cancelled.
@@ -36,6 +39,20 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Prepare pinned DAP integration fixture
         run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
+      - name: Prepare Onlooker search tools
+        run: &search-tools |
+          cd "$RUNNER_TEMP"
+          mkdir -p lists/partial
+          apt=(apt-get -o "Dir::State::lists=$RUNNER_TEMP/lists" -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          "${apt[@]}" update -o APT::Update::Error-Mode=any
+          "${apt[@]}" download fd-find ripgrep
+          for package in fd-find_*.deb ripgrep_*.deb; do
+            dpkg-deb --extract "$package" search-tools
+          done
+          ln -s fdfind search-tools/usr/bin/fd
+          search-tools/usr/bin/fd --version
+          search-tools/usr/bin/rg --version
+          echo "$RUNNER_TEMP/search-tools/usr/bin" >> "$GITHUB_PATH"
       - run: pnpm run verify
       - name: Check the README extension table
         run: |
@@ -105,6 +122,8 @@ jobs:
           PI_VERSION: ${{ matrix.pi }}
       - name: Prepare pinned DAP integration fixture
         run: node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
+      - name: Prepare Onlooker search tools
+        run: *search-tools
       - if: matrix.pi != 'latest'
         name: Check the packages whose oldest supported Pi is ${{ matrix.pi }}
         run: |
@@ -242,6 +261,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
       - run: corepack enable pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - if: matrix.package == 'pi-onlooker'
+        name: Prepare Onlooker search tools
+        run: *search-tools
       - if: matrix.package == 'pi-hl-dap'
         name: Prepare pinned DAP integration fixture
         run: node scripts/fetch-vscode-js-debug.mjs
