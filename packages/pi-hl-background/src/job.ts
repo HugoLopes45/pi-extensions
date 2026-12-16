@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
   lstatSync,
   fstatSync,
@@ -18,6 +19,7 @@ import { join } from "node:path";
 
 import { getPackageDir, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { errorCode } from "pi-hl-utils/errors";
 
 export type Options = Parameters<BashOperations["exec"]>[2];
 
@@ -55,8 +57,7 @@ function launch() {
     clearTimeout(deadline);
     ready.reject(new Error("Cannot start the Pi Bash worker"));
     for (const dir of active) {
-      if (existsSync(dir) && !existsSync(join(dir, "result")))
-        writeFileSync(join(dir, "result"), "worker lost");
+      if (existsSync(dir) && !existsSync(join(dir, "result"))) recordLoss(dir);
     }
   });
   return { child, active, ready: ready.promise };
@@ -83,6 +84,7 @@ export function supervisor() {
       try {
         active.add(dir);
         writeFileSync(join(dir, "output"), "");
+        writeFileSync(join(dir, "worker"), String(child.pid));
         const job: Launch = {
           dir,
           command,
@@ -125,7 +127,7 @@ export function stop(dir: string) {
 export function observe(dir: string, changed: () => void, failed: (error: Error) => void) {
   // macOS may not report writes to an open log on its parent directory.
   const events = watch(dir, { persistent: false }, (_event, file) => {
-    if (!file || file === "result") changed();
+    if (!file || file === "result" || file === "lost") changed();
   });
   events.on("error", failed);
   const output = watch(join(dir, "output"), { persistent: false }, changed);
@@ -187,13 +189,62 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
 }
 
 export function clean(dir: string) {
-  for (const name of ["output", "result", "stop"]) rmSync(join(dir, name), { force: true });
+  for (const name of ["output", "result", "stop", "worker", "pending", "lost"])
+    rmSync(join(dir, name), { force: true });
   rmdirSync(dir);
+}
+
+function workerPid(dir: string) {
+  let fd: number;
+  try {
+    fd = openSync(
+      join(dir, "worker"),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "EACCES", "ENXIO"].includes(errorCode(error) ?? "")) return;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > 10) return;
+    const bytes = Buffer.alloc(11);
+    const count = readSync(fd, bytes);
+    if (count !== info.size) return;
+    const raw = bytes.toString("utf8", 0, count);
+    if (!/^[1-9]\d*$/.test(raw)) return;
+    const pid = Number(raw);
+    return pid > 1 && pid <= 0x7fffffff ? pid : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Only a missing process proves loss. Legacy jobs and inaccessible or reused PIDs stay unconfirmed.
+export function recoverWorker(dir: string) {
+  if (existsSync(join(dir, "result")) || existsSync(join(dir, "lost"))) return;
+  const pid = workerPid(dir);
+  if (pid === undefined) return;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (errorCode(error) === "ESRCH") recordLoss(dir);
+  }
+}
+
+function recordLoss(dir: string) {
+  // Existence alone signals loss. Readers never see a partial result, and a real exit wins.
+  try {
+    writeFileSync(join(dir, "lost"), "", { flag: "wx" });
+  } catch (cause) {
+    if (errorCode(cause) !== "EEXIST") throw cause;
+  }
 }
 
 function result(dir: string) {
   const path = join(dir, "result");
-  if (!existsSync(path)) return undefined;
+  const lost = existsSync(join(dir, "lost"));
+  if (!existsSync(path)) return lost ? "worker lost" : undefined;
   const code = readFileSync(path, "utf8");
   if (code === "stopped" || code === "timeout" || code === "worker lost") return code;
   if (!/^\d{1,3}$/.test(code) || Number(code) > 255)
