@@ -49,10 +49,27 @@ describe("searchEntries", () => {
       `${user} user: Keep MARKER\n${newer} toolResult recall: [recall result] MARKER copy\n[4 matches. Use offset=3 for more.]`,
     );
     expect(await searchEntries(branch, { ...options, offset: 2 })).toBe(
-      `${newer} toolResult recall: [recall result] MARKER copy\n${older} toolResult recall: [recall result] MARKER copy`,
+      `${newer} toolResult recall: [recall result] MARKER copy\n${older} = ${newer}`,
     );
     expect(await searchEntries(branch, { query: "copy", regex })).toContain(older);
     expect(readEntry(branch, user, {})).toBe("Keep MARKER");
+  });
+
+  it("shortens only exact recall copies and keeps each page self-contained", async () => {
+    const t = new Transcript();
+    const text = "MARKER" + "x".repeat(180);
+    const older = t.tool("recall", {}, text);
+    const variant = t.tool("recall", {}, text + "!");
+    const newer = t.tool("recall", {}, text);
+    const branch = t.branch();
+    const query = "MARKER";
+    const page = await searchEntries(branch, { query });
+    expect(page).toContain(`${variant} toolResult recall:`);
+    expect(page).toContain(`${older} = ${newer}`);
+    expect(await searchEntries(branch, { query, offset: 2 })).toContain(
+      `${older} toolResult recall:`,
+    );
+    expect(readEntry(branch, variant, {})).toContain(text + "!");
   });
 
   it("keeps assistant queries in chronological rank but moves their results last", async () => {
