@@ -334,6 +334,114 @@ it("stops a selected job and rejects unknown ids", async () => {
   await expect.poll(() => call("background", { id: 1 }), { timeout: 1500 }).toContain("stopped");
 });
 
+function publishResult(dir: string, value: string) {
+  writeFileSync(resolve(dir, "pending"), value);
+  renameSync(resolve(dir, "pending"), resolve(dir, "result"));
+}
+
+function savedJobs(count: number) {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const hash = createHash("sha256").update(manager.getSessionId()).digest("hex").slice(0, 16);
+  const dirs = Array.from({ length: count }, (_, index) => {
+    const dir = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+    writeFileSync(resolve(dir, "output"), "output-" + (index + 1));
+    manager.appendCustomEntry("pi-hl-background", dir);
+    return dir;
+  });
+  return { manager, dirs };
+}
+
+it("keeps thirty completions out of chat and surfaces the failed job once", async () => {
+  const { manager, dirs } = savedJobs(30);
+  const { session, notices, call } = await start(30, manager);
+  const signals = () => session.messages.filter((m) => m.role === "custom");
+  for (const end of [10, 20, 30]) {
+    dirs.slice(end - 10, end).forEach((dir) => publishResult(dir, dir === dirs[14] ? "9" : "0"));
+    await expect.poll(() => JSON.stringify(signals())).toContain("Background #" + end + ":");
+    const ids = signals().flatMap((m) =>
+      [...String(m.content).matchAll(/Background #(\d+):/g)].map((match) => Number(match[1])),
+    );
+    expect(ids.toSorted((a, b) => a - b)).toEqual(Array.from({ length: end }, (_, i) => i + 1));
+  }
+  expect(signals().filter((m) => m.display)).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toContain("#15: exit 9");
+  expect(notices[0]).toMatch(/\/bg for details\.$/);
+  expect(session.messages.some((m) => m.role === "assistant")).toBe(false);
+  for (let id = 1; id <= 30; id++)
+    expect(await call("background", { id })).toContain("output-" + id);
+});
+
+it("keeps the agent signal when the user opens /bg before delivery", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, notices } = await start(30, manager);
+  for (const dir of dirs) writeFileSync(resolve(dir, "result"), "0");
+  await session.prompt("/bg");
+  expect(notices.join(" ")).toContain("output-1");
+  await expect.poll(() => session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+  expect(notices).toHaveLength(1);
+});
+
+it("recovers a result across reload before delivery without waking the model", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, notices } = await start(30, manager);
+  for (const dir of dirs) writeFileSync(resolve(dir, "result"), "7");
+  await session.reload();
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toContain("#1: exit 7");
+  expect(session.messages).toHaveLength(0);
+});
+
+it("summarizes unread results once on resume and retains uncertainty", async () => {
+  const { manager, dirs } = savedJobs(30);
+  dirs.forEach((dir, i) => writeFileSync(resolve(dir, "result"), i === 4 ? "worker lost" : "0"));
+  const { session, notices } = await start(30, manager);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]).toContain("30");
+  expect(notices[0]).toContain("#5: worker lost");
+  expect(notices[0]).toContain("/bg");
+  await session.reload();
+  expect(notices).toHaveLength(1);
+  expect(session.messages).toHaveLength(0);
+});
+
+it.each(["resume", "live"])(
+  "keeps every lost monitor identifiable after a mixed %s batch",
+  async (mode) => {
+    const { manager, dirs } = savedJobs(3);
+    const finish = () => dirs.forEach((dir, index) => publishResult(dir, index ? "invalid" : "9"));
+    if (mode === "resume") finish();
+    const { notices, call } = await start(30, manager);
+    if (mode === "live") finish();
+    await expect.poll(() => notices.length).toBe(1);
+    // A transient status error can disappear without restoring the observer.
+    for (const dir of dirs.slice(1)) renameSync(resolve(dir, "result"), resolve(dir, "old-result"));
+    const list = await call("background", {});
+    expect(list).toContain("#1 exit 9");
+    for (const id of [2, 3]) {
+      expect(list).toContain(
+        "#" + id + " running · monitoring lost: Invalid background exit status",
+      );
+      expect(await call("background", { id })).toContain(
+        "monitoring lost: Invalid background exit status",
+      );
+    }
+    expect(notices).toHaveLength(1);
+  },
+);
+
+it("reports bad status data without hiding healthy jobs", async () => {
+  const { manager, dirs } = savedJobs(2);
+  dirs.forEach((dir, i) => writeFileSync(resolve(dir, "result"), i ? "0" : "invalid"));
+  const { notices, call, session } = await start(30, manager);
+  expect(notices.join(" ")).toContain("Invalid background exit status");
+  expect(await call("background", { id: 1 })).toContain("output-1");
+  await session.prompt("/bg");
+  expect(notices.at(-1)).toContain("output-1");
+  expect(await call("background", {})).toContain("#1 unavailable: Invalid background exit status");
+  expect(await call("background", { id: 2 })).toContain("output-2");
+});
+
 it("wakes idle Pi once with the actual result", async () => {
   const { session, call, faux } = await start();
   await call("bash", {
@@ -347,6 +455,7 @@ it("wakes idle Pi once with the actual result", async () => {
   const notices = session.messages.filter((m) => m.role === "custom");
   expect(notices).toHaveLength(1);
   expect(JSON.stringify(notices)).toContain("exit 0");
+  expect(notices[0]?.display).toBe(false);
 });
 
 it("never assigns a missing job's id to its neighbour after reload or branch navigation", async () => {

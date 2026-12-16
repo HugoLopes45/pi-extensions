@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { errorText } from "pi-hl-utils/errors";
-import { formatDuration, joinInline, noticeText, statusMark, widgetLines } from "pi-hl-utils/ui";
+import { formatDuration, joinInline, statusMark, widgetLines } from "pi-hl-utils/ui";
 
 import { observe, recoverWorker, status, tail } from "./job.js";
 
@@ -68,9 +68,38 @@ function progress(dir: string, name?: string) {
   };
 }
 export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
-  const active = new Map<number, { close: () => void; display: ReturnType<typeof progress> }>();
+  const active = new Map<
+    number,
+    {
+      close: () => void;
+      check: () => void;
+      display: ReturnType<typeof progress>;
+    }
+  >();
   let ticker: NodeJS.Timeout | undefined;
-  const notices = new Map<string, { text: string; wake: number | undefined }>();
+  type Result = { id: number; result: string };
+  const notices = new Map<string, Result & { wake: number | undefined }>();
+  const resumed: Result[] = [];
+  const failures: Result[] = [];
+  const lost = new Map<number, string>();
+  function failure(id: number, cause: string) {
+    lost.set(id, cause);
+    return { id, result: "monitoring lost: " + cause };
+  }
+
+  function summarize(batch: Result[], resume = false) {
+    const issues = batch.filter((item) => item.result !== "exit 0");
+    const first = issues[0] ?? (resume ? batch[0] : undefined);
+    if (!first) return;
+    const count = batch.length > 1 ? batch.length + " jobs · " : "";
+    const detail =
+      issues.length || batch.length === 1 ? "#" + first.id + ": " + first.result : "all succeeded";
+    const more = issues.length > 1 ? " (+" + (issues.length - 1) + " more issues)" : "";
+    ctx.ui.notify(
+      "Background " + count + detail + more + ". Use /bg for details.",
+      issues.length ? "warning" : "info",
+    );
+  }
   const delivered = new Set(
     ctx.sessionManager
       .getEntries()
@@ -125,15 +154,18 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     });
   }
   function flush() {
+    // File watchers can coalesce simultaneous completions. Reconcile once per batch, not on a timer loop.
+    for (const job of active.values()) job.check();
     timer = undefined;
-    if (!notices.size) return;
     const batch = [...notices.values()];
+    summarize([...failures.splice(0), ...batch]);
+    if (!batch.length) return;
     const triggerTurn = batch.some((item) => item.wake === revision) && !ctx.hasPendingMessages();
     pi.sendMessage(
       {
         customType: key,
-        content: batch.map((item) => item.text).join("\n"),
-        display: true,
+        content: batch.map(({ id, result }) => "Background #" + id + ": " + result).join("\n"),
+        display: false,
       },
       { triggerTurn, deliverAs: "followUp" },
     );
@@ -144,7 +176,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     const started = revision;
     function failed(error: unknown) {
       close(id);
-      ctx.ui.notify(noticeText("Background", errorText(error)), "error");
+      failures.push(failure(id, errorText(error)));
+      timer ??= setTimeout(flush, 100);
     }
     function check() {
       try {
@@ -160,8 +193,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
           return;
         }
         notices.set(dir, {
-          text:
-            "Background #" + id + ": " + result + ". Use background with id " + id + " for output.",
+          id,
+          result,
           wake: restored ? undefined : started,
         });
         timer ??= setTimeout(flush, 100);
@@ -173,12 +206,13 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       recoverWorker(dir);
       const result = status(dir);
       if (result !== "running") {
-        ctx.ui.notify("Background #" + id + ": " + result + ". Use /bg for output.");
+        if (result !== "stopped") resumed.push({ id, result });
         seen(dir);
         return;
       }
     }
     active.set(id, {
+      check,
       display: progress(dir, name),
       close: observe(dir, check, failed),
     });
@@ -189,6 +223,13 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     size: () => active.size,
     seen,
     track,
+    problem: (id: number) => lost.get(id),
+    unavailable(id: number, cause: string) {
+      resumed.push(failure(id, cause));
+    },
+    finishRestore() {
+      summarize(resumed.splice(0), true);
+    },
     newPrompt() {
       revision++;
     },
