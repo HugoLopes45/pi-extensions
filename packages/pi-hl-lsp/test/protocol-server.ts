@@ -829,7 +829,7 @@ async function publishDiagnostics(value: unknown, changed: boolean) {
   synchronized = uri;
   if (silent(uri, changed)) return;
   if (mode === "slow-error-lines") {
-    log("pending diagnostics");
+    log(`pending diagnostics ${uri}`);
     await delay(1000);
   }
   if (mode === "staged") {
