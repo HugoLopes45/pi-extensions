@@ -201,7 +201,7 @@ export class LanguageServer {
   private diagnosticProvider = false;
   private readonly registered = new Set<string>();
   private readonly progressTokens = new Set<string | number>();
-  private activity = Promise.withResolvers<void>();
+  private readonly activityListeners = new Set<() => void>();
   private readonly pullListeners = new Set<() => void>();
   private readonly refreshListeners = new Set<() => void>();
   private quiescent = true;
@@ -354,14 +354,13 @@ export class LanguageServer {
     return this.progressTokens.size > 0;
   }
 
-  // Resolves on the next progress event or publication; the quiet window restarts on it.
-  get nextActivity(): Promise<void> {
-    return this.activity.promise;
+  onActivity(listener: () => void): () => void {
+    this.activityListeners.add(listener);
+    return () => this.activityListeners.delete(listener);
   }
 
   private markActivity(): void {
-    this.activity.resolve();
-    this.activity = Promise.withResolvers<void>();
+    for (const listener of this.activityListeners) listener();
   }
 
   // Resolves true once no work-done progress is open, or false when signal aborts first.

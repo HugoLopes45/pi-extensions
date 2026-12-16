@@ -696,6 +696,8 @@ it("joins a push that follows a non-empty pull made after a refresh", async () =
 });
 
 it("reports a server still working when activity never pauses for the quiet window", async () => {
+  const timers = () => process.getActiveResourcesInfo().filter((type) => type === "Timeout").length;
+  const before = timers();
   const { instance, file } = await controller("pull-progress-chatter", true, true, {
     timeoutMs: 2000,
   });
@@ -704,6 +706,8 @@ it("reports a server still working when activity never pauses for the quiet wind
     evidence: "server_busy",
     diagnostics: [],
   });
+  // A burst of 50 reports must not leave a timer per report behind.
+  expect(timers() - before).toBeLessThan(50);
 });
 
 it("keeps an empty pull after a refresh provisional, then reports the push", async () => {
@@ -934,7 +938,7 @@ it("ignores a publication from before an edit when the edit is undone", async ()
 });
 
 it("does not settle while a progress token opened inside the quiet window stays open", async () => {
-  const { instance, file } = await controller("pull-progress-open-late", true, true, {
+  const { instance, file, spawnLog } = await controller("pull-progress-open-late", true, true, {
     timeoutMs: 5000,
   });
   const started = performance.now();
@@ -944,6 +948,7 @@ it("does not settle while a progress token opened inside the quiet window stays 
     diagnostics: [],
   });
   expect(performance.now() - started).toBeGreaterThan(2400);
+  expect(await events(spawnLog)).toEqual(["pull", "idle", "pull"]);
 });
 
 it("settles a progress-only clean file one quiet window after the last progress end, without a second wait", async () => {
