@@ -9,41 +9,60 @@ import { observe, recoverWorker, status, tail } from "./job.js";
 
 export const key = "pi-hl-background";
 const reported = key + "-reported";
-function progress(dir: string) {
-  const log = statSync(dir + "/output");
-  let changed = log.mtimeMs;
+const staleAfter = 10_000;
+
+function latestPercent(output: string) {
+  let latest: number | undefined;
+  for (const match of output.matchAll(/(?<![\d.,])\d{1,3}(?:[.,]\d+)?[^\S\r\n]*%/g)) {
+    const value = Number.parseFloat(match[0].replace(",", "."));
+    if (value <= 100) latest = value;
+  }
+  return latest;
+}
+
+function progress(dir: string, name?: string) {
+  const path = dir + "/output";
+  const { birthtimeMs } = statSync(path);
+  let log: { size: number; mtimeMs: number; ino: number } | undefined;
   let sample: { time: number; percent: number } | undefined;
   let estimate: string | undefined;
-  let label: string | undefined;
+  let previous: number | undefined;
+  let changed = birthtimeMs;
   function refresh() {
-    changed = Date.now();
-    const last = tail(dir)
-      .split(/[\r\n]/)
-      .at(-1);
-    const match = last?.match(/\b(100|\d{1,2})%/);
-    if (!match) return;
-    const percent = Number(match[1]);
-    label = match[0];
-    if (!sample || percent < sample.percent) {
-      sample = { time: changed, percent };
+    const next = statSync(path);
+    if (log?.size === next.size && log.mtimeMs === next.mtimeMs && log.ino === next.ino) return;
+    log = next;
+    record(latestPercent(tail(dir)), next.mtimeMs);
+  }
+  function record(percent: number | undefined, time: number) {
+    if (percent === undefined || percent === previous) return;
+    if (!sample || percent < (previous ?? 0) || time - changed >= staleAfter) {
+      sample = { time, percent };
       estimate = undefined;
-    } else if (percent > sample.percent && changed - sample.time >= 1000) {
+    } else if (time - sample.time >= 1000) {
       estimate =
         "~" +
-        formatDuration(((changed - sample.time) * (100 - percent)) / (percent - sample.percent)) +
+        formatDuration(((time - sample.time) * (100 - percent)) / (percent - sample.percent)) +
         " left";
     }
+    previous = percent;
+    changed = time;
   }
-  refresh();
-  changed = log.mtimeMs;
   return {
     refresh,
     parts() {
       const now = Date.now();
+      const age = now - changed;
+      const silent = log && now - log.mtimeMs >= 600_000;
       return [
-        formatDuration(now - log.birthtimeMs),
-        label,
-        now - changed >= 600000 ? "silent 10m+" : estimate,
+        formatDuration(now - birthtimeMs),
+        previous === undefined ? undefined : previous + "%",
+        name,
+        silent
+          ? "silent 10m+"
+          : previous !== undefined && age >= staleAfter
+            ? "unchanged " + formatDuration(age)
+            : estimate,
       ];
     },
   };
@@ -87,11 +106,18 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       ticker.unref();
       return {
         render(width) {
-          const rows = [...active].map(([id, job]) =>
-            joinInline(theme, [statusMark(theme, "active") + " #" + id, ...job.display.parts()]),
-          );
-          const lines =
-            width < 30 ? [rows[0] ?? ""] : widgetLines(theme, { title: "Background", rows });
+          const counts = active.size + " running · /bg";
+          if (width < 30 || tui.terminal.rows < 18) return [truncateToWidth(counts, width)];
+          const rows = [...active]
+            .slice(-2)
+            .map(([id, job]) =>
+              joinInline(theme, [statusMark(theme, "active") + " #" + id, ...job.display.parts()]),
+            );
+          const lines = widgetLines(theme, {
+            title: "Background",
+            counts,
+            rows,
+          });
           return lines.map((line) => truncateToWidth(line, width));
         },
         invalidate: () => {},
@@ -113,7 +139,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     );
     for (const dir of notices.keys()) seen(dir);
   }
-  function track(dir: string, id: number, restored = false) {
+  function track(dir: string, id: number, restored = false, name?: string) {
     if (delivered.has(dir)) return;
     const started = revision;
     function failed(error: unknown) {
@@ -153,7 +179,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       }
     }
     active.set(id, {
-      display: progress(dir),
+      display: progress(dir, name),
       close: observe(dir, check, failed),
     });
     render();
