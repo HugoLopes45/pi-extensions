@@ -21,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 import { getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { errorText } from "pi-hl-utils/errors";
+import { errorCode, errorText } from "pi-hl-utils/errors";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 
@@ -297,7 +297,7 @@ export async function applyTextEdits(
 }
 
 // Holds the queue of every target, in path order, so two renames cannot wait on each other.
-async function queued<T>(
+export async function queued<T>(
   files: string[],
   signal: AbortSignal | undefined,
   run: () => Promise<T>,
@@ -475,7 +475,7 @@ export async function moveFile(
   await access(dirname(from), constants.W_OK | constants.X_OK);
   signal?.throwIfAborted();
   await link(from, to).catch((error: unknown) => {
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    const code = errorCode(error);
     if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP")
       throw new Error(
         `The file system refuses the hard link that moving the file needs (${code})`,
@@ -498,11 +498,8 @@ export async function moveFile(
 }
 
 function isMissingPath(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    (error.code === "ENOENT" || error.code === "ENOTDIR")
-  );
+  const code = errorCode(error);
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 async function realpathOrMissing(path: string): Promise<string | undefined> {
@@ -590,7 +587,7 @@ async function reserveRecovery(planned: Planned[], root: string) {
       await mkdir(slot, { mode: 0o700 });
       return slot;
     } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      if (errorCode(error) !== "EEXIST") throw error;
     }
   }
   throw new Refusal(
@@ -701,7 +698,7 @@ function running(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+    return errorCode(error) !== "ESRCH";
   }
 }
 

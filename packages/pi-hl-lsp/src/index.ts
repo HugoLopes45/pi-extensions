@@ -1,9 +1,11 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   isEditToolResult,
+  isToolCallEventType,
   isWriteToolResult,
   type ExtensionAPI,
   type ExtensionContext,
@@ -17,6 +19,7 @@ import { Value } from "typebox/value";
 import { formatCodeActions } from "./code-actions.js";
 import {
   LspController,
+  type EditBaseline,
   type EditCheck,
   type FormatOutcome,
   type InstanceStatus,
@@ -27,7 +30,7 @@ import {
 import { formatNewErrors } from "./format.js";
 import type { LspChange } from "./menu.js";
 import { outside } from "./project-files.js";
-import { recoverInterruptedEdits } from "./rename.js";
+import { queued, recoverInterruptedEdits } from "./rename.js";
 import { commandSpec, lspSettings, readSettings } from "./settings.js";
 import { checkOffers, findOffers, setupChanges, type Offer, type SetupResults } from "./setup.js";
 import { bounded } from "./text.js";
@@ -317,30 +320,16 @@ async function formatLine(
   return `hl-lsp: formatted ${displayPath(cwd, file)} (${outcome.edits} edits)`;
 }
 
-// Formatting runs before the new-error check, so the reported errors describe the final text.
-async function postEditNotes(
-  current: LspController,
-  cwd: string,
-  file: string,
-  signal: AbortSignal | undefined,
-): Promise<string[]> {
-  const formatted = await formatLine(current, cwd, file, signal);
-  const checked = await checkLine(current, cwd, file, signal);
-  return [formatted, checked].filter((line) => line !== undefined);
-}
-
 async function checkLine(
   current: LspController,
   cwd: string,
   file: string,
-  signal: AbortSignal | undefined,
+  signal: AbortSignal,
 ): Promise<string | undefined> {
-  const check = await current
-    .newErrors(file, postEditDeadline(signal))
-    .catch((error: unknown): EditCheck => ({
-      outcome: "unchecked",
-      reason: errorText(error),
-    }));
+  const check = await current.newErrors(file, signal).catch((error: unknown): EditCheck => ({
+    outcome: "unchecked",
+    reason: errorText(error),
+  }));
   return check && editCheckLine(check, displayPath(cwd, file));
 }
 
@@ -353,22 +342,26 @@ async function changedFileLines(
 ): Promise<string[]> {
   const checked = files.slice(0, CHECKED_FILES_LIMIT);
   const lines: (string | undefined)[] = [];
-  for (const file of checked) lines.push(await checkLine(current, cwd, file, signal));
+  for (const file of checked)
+    lines.push(await checkLine(current, cwd, file, postEditDeadline(signal)));
   const skipped = files.length - checked.length;
   if (skipped > 0) lines.push(`hl-lsp: ${skipped} more changed files were not checked for errors`);
   return lines.filter((line) => line !== undefined);
 }
 
 // Silence means the file was checked and has no new error, so an unfinished check must say so.
-function editCheckLine(check: EditCheck, path: string): string | undefined {
+function editCheckLine(check: EditCheck, path: string, previous?: EditCheck): string | undefined {
   if (check.outcome === "unchecked")
     return `hl-lsp: ${path} was not checked for errors: ${bounded(check.reason, { maxBytes: 512, maxLines: 1 }).content}`;
   const { errors } = check;
   if (errors.length === 0) return undefined;
+  // Equal prefixes do not establish that the full errors match.
+  if (previous && !errors.some((error) => error.truncated) && isDeepStrictEqual(previous, check))
+    return undefined;
   const one = errors.length === 1;
   const header = check.compared
     ? `hl-lsp: ${errors.length} new ${one ? "error" : "errors"} in ${path}`
-    : `hl-lsp: ${errors.length} ${one ? "error" : "errors"} in ${path}; no check ran before this edit, so ${one ? "it" : "some"} may be older`;
+    : `hl-lsp: ${errors.length} ${one ? "error" : "errors"} in ${path}; no reliable pre-edit comparison, so ${one ? "it" : "some"} may be older`;
   return `${header}\n${formatNewErrors(errors).text}`;
 }
 
@@ -377,6 +370,8 @@ export default function hlLsp(pi: ExtensionAPI): void {
   let name = "HL LSP";
   let issue: string | undefined;
   let epoch = 0;
+  const edits = new Map<string, EditBaseline>();
+  const reported = new Map<string, EditCheck>();
 
   function status() {
     return {
@@ -386,16 +381,16 @@ export default function hlLsp(pi: ExtensionAPI): void {
     };
   }
   async function stop() {
-    epoch++;
+    edits.clear();
+    reported.clear();
+    const generation = ++epoch;
     const previous = controller;
     controller = undefined;
     await previous?.dispose();
+    return generation;
   }
   async function reset(ctx: ExtensionContext) {
-    const previous = controller;
-    controller = undefined;
-    const generation = ++epoch;
-    await previous?.dispose();
+    const generation = await stop();
     if (epoch !== generation) return;
     issue = undefined;
     try {
@@ -417,7 +412,9 @@ export default function hlLsp(pi: ExtensionAPI): void {
     if (ctx.mode === "tui" && !issue) await setup(ctx, true);
   });
   pi.on("session_tree", async (_event, ctx) => reset(ctx));
-  pi.on("session_shutdown", async () => stop());
+  pi.on("session_shutdown", async () => {
+    await stop();
+  });
   pi.on("context", async (event) => {
     const current = controller;
     const summary = await current?.summary();
@@ -438,13 +435,81 @@ export default function hlLsp(pi: ExtensionAPI): void {
     };
   });
 
-  // A failed or unchecked edit keeps its result; the edit itself has already succeeded.
+  // A sibling can break a caller omitted from its own scan, even if the two lists are disjoint.
+  function rememberEdit(id: string, batch: EditBaseline) {
+    if (edits.size) {
+      for (const prior of batch.files) prior.correlated = false;
+      for (const pending of edits.values())
+        for (const prior of pending.files) prior.correlated = false;
+    }
+    edits.set(id, batch);
+  }
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (!isToolCallEventType("edit", event) && !isToolCallEventType("write", event)) return;
+    const current = controller;
+    const path = mutationPath(pi, ctx.cwd, event.toolName, event.input);
+    if (!current || !path) return;
+    const deadline = postEditDeadline(ctx.signal);
+    const batch = await current
+      .beforeEdit(path, event.input, deadline, CHECKED_FILES_LIMIT)
+      .catch((error: unknown): EditBaseline => {
+        const reason = deadline.aborted
+          ? "timeout"
+          : bounded(errorText(error), { maxBytes: 512, maxLines: 1 }).content;
+        return {
+          files: [],
+          notes: [`hl-lsp: pre-edit check incomplete: ${reason}`],
+        };
+      });
+    if (current !== controller || ctx.signal?.aborted) return;
+    rememberEdit(event.toolCallId, batch ?? { files: [], notes: [] });
+  });
+  // Pi skips tool_result for blocked and cancelled calls.
+  pi.on("tool_execution_end", (event) => {
+    edits.delete(event.toolCallId);
+    if (!edits.size) reported.clear();
+  });
+
+  // Formatting runs before the new-error check, so the reported errors describe the final text.
+  async function postEditNotes(
+    current: LspController,
+    { cwd, signal }: ExtensionContext,
+    file: string,
+    callId: string,
+  ): Promise<string[]> {
+    const batch = edits.get(callId);
+    const lines: (string | undefined)[] = [];
+    try {
+      // Let Pi finish already queued sibling writes. Never hold its queue while formatting.
+      if (edits.size > 1) await queued([file], postEditDeadline(signal), () => Promise.resolve());
+      lines.push(await formatLine(current, cwd, file, signal));
+      const deadline = postEditDeadline(signal);
+      const results = batch?.files.length
+        ? await current.afterEdit(file, deadline, batch)
+        : [{ file, check: await current.newErrors(file, deadline, false) }];
+      for (const result of results) {
+        const { check } = result;
+        if (!check) continue;
+        const path = displayPath(cwd, result.file);
+        const previous = reported.get(path);
+        reported.set(path, check);
+        lines.push(editCheckLine(check, path, previous));
+      }
+    } catch (error) {
+      lines.push(
+        editCheckLine({ outcome: "unchecked", reason: errorText(error) }, displayPath(cwd, file)),
+      );
+    }
+    lines.push(...(batch?.notes ?? []));
+    return lines.filter((line) => line !== undefined);
+  }
   pi.on("tool_result", async (event, ctx) => {
     if (event.isError || !(isEditToolResult(event) || isWriteToolResult(event))) return;
     const current = controller;
     const path = mutationPath(pi, ctx.cwd, event.toolName, event.input);
     if (!current || !path) return;
-    const notes = await postEditNotes(current, ctx.cwd, path, ctx.signal);
+    const notes = await postEditNotes(current, ctx, path, event.toolCallId);
     if (notes.length === 0) return;
     return {
       content: [...event.content, ...notes.map((text) => ({ type: "text" as const, text }))],
