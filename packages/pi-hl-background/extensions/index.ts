@@ -149,6 +149,7 @@ export default function background(pi: ExtensionAPI) {
     const native = createBashToolDefinition(ctx.cwd);
     if (!native.outputSchema)
       throw new Error("Background requires Pi's structured Bash output schema.");
+    const reserved = new Set<symbol>();
     const wrapper = defineTool({
       ...native,
       promptGuidelines: [
@@ -177,9 +178,11 @@ export default function background(pi: ExtensionAPI) {
           ...config.parseOptions(raw, "global"),
         };
         const direct = !nested.has(id);
-        const full = direct && current.size() + pending.size >= maxJobs;
+        const full = direct && current.size() + reserved.size >= maxJobs;
+        const managed = direct && !full;
         if (full && args.background)
           throw new Error("Background job limit reached. Wait for a job to finish or stop one.");
+        const slot = Symbol();
         const operations: BashOperations = {
           async exec(command, cwd, opts) {
             const dir = await worker.start(session, command, cwd, opts, shellPath);
@@ -191,14 +194,18 @@ export default function background(pi: ExtensionAPI) {
               reason: result,
               log_path: dir + "/output",
             };
+            reserved.delete(slot);
             current.track(dir, job.id);
             throw new Promoted(job, tail(dir));
           },
         };
         const tool = createBashToolDefinition(context.cwd, {
           ...shellOptions(shellCommandPrefix, shellPath),
-          ...(direct && !full ? { operations } : {}),
+          ...(managed ? { operations } : {}),
         });
+        if (!managed) return tool.execute(id, args, signal, update, context);
+        // Reserve before the worker starts, not when it becomes eligible for promotion.
+        reserved.add(slot);
         try {
           return await tool.execute(id, args, signal, update, context);
         } catch (error) {
@@ -211,6 +218,8 @@ export default function background(pi: ExtensionAPI) {
               },
             };
           throw error;
+        } finally {
+          reserved.delete(slot);
         }
       },
     });

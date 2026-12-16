@@ -27,6 +27,7 @@ async function start(
   afterSeconds = 30,
   manager = SessionManager.inMemory(import.meta.dirname),
   maxJobs = 16,
+  onWidget?: () => void,
 ) {
   const cwd = import.meta.dirname;
   const faux = fauxProvider({
@@ -111,6 +112,7 @@ async function start(
           render = () => [];
           return;
         }
+        onWidget?.();
         const component = content(createMenuTui().tui, ui.theme);
         render = (width) => component.render(width).map(stripTerminalSequences);
       },
@@ -224,6 +226,44 @@ it("preserves shell quotes and multiline scripts", async () => {
   const { call } = await start();
   expect(await call("bash", { command: "x='a ; b'\nprintf '%s' \"$x\"" })).toBe("a ; b");
 });
+it("reserves the last job slot across parallel calls in one turn", async () => {
+  const { session, faux, call } = await start(30, undefined, 1);
+  faux.setResponses([
+    fauxAssistantMessage([
+      fauxToolCall("bash", { command: "sleep 2", background: true }),
+      fauxToolCall("bash", { command: "sleep 3", background: true }),
+    ]),
+    fauxAssistantMessage("ok"),
+  ]);
+  await session.prompt("Run both commands");
+  const results = session.messages.filter((message) => message.role === "toolResult");
+  expect(results).toHaveLength(2);
+  expect(results.filter((result) => result.isError)).toHaveLength(1);
+  const error = results.find((result) => result.isError)?.content[0];
+  expect(error?.type === "text" && error.text).toContain("Background job limit reached");
+  expect(await call("background", {})).toContain("#1");
+  await call("background", { id: 1, stop: true });
+});
+
+it("counts a promoted command once while handing it to the monitor", async () => {
+  let second: Promise<unknown> | undefined;
+  const { session, call } = await start(30, undefined, 2, () => {
+    if (!bash) throw new Error("Missing Bash tool");
+    second ??= bash
+      .execute("parallel", {
+        command: "printf admitted",
+        background: true,
+      })
+      .catch((error: unknown) => error);
+  });
+  const bash = session.agent.state.tools.find((tool) => tool.name === "bash");
+  await call("bash", { command: "sleep 2", background: true });
+  await expect(second).resolves.toMatchObject({
+    content: [{ type: "text", text: "admitted" }],
+  });
+  await call("background", { id: 1, stop: true });
+});
+
 it("limits explicit jobs before launch and frees capacity on exit", async () => {
   const { call } = await start(30, undefined, 1);
   await call("bash", { command: "sleep 3", background: true });
@@ -315,8 +355,8 @@ it("distinguishes a command returning 124 from a deadline", async () => {
   const { call } = await start();
   expect(await call("bash", { command: "exit 124", timeout: 3 })).toContain("exited with code 124");
 });
-it("rejects invalid timeouts before launching a job", async () => {
-  const { call } = await start();
+it("rejects invalid timeouts before launching a job and releases the slot", async () => {
+  const { call } = await start(30, undefined, 1);
   const reply = await call("bash", {
     command: "echo should-not-run",
     timeout: 0,
@@ -325,6 +365,7 @@ it("rejects invalid timeouts before launching a job", async () => {
   expect(reply).toContain("Invalid timeout");
   expect(reply).not.toContain("exited with code");
   expect(await call("background", {})).toBe("No background jobs");
+  expect(await call("bash", { command: "echo ready", background: true })).toContain("ready");
 });
 it("recovers after the detached worker exits", async () => {
   const { call } = await start();
