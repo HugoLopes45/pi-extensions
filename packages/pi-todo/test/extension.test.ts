@@ -147,12 +147,13 @@ it("shows a blocker with a reason, then resumes the same task", async () => {
   expect(await call({ action: "start", id: 1 })).toBe("1 active: Test import");
 });
 
-it("exposes no regex look-around to Codex in todo parameters or results", async () => {
+it("keeps todo parameters and results compatible with Codex and Fable", async () => {
   const { session } = await start();
   const tool = session.getToolDefinition("todo");
   if (!tool) throw new Error("Missing todo");
   const schemas = JSON.stringify([tool.parameters, tool.outputSchema]);
   expect(schemas).not.toMatch(/"pattern":"[^"]*\(\?<?[=!]/);
+  expect(schemas).not.toMatch(/"pattern":"[^"]*\\[pP]\{/);
 });
 
 it("rejects a malformed batch without adding its valid prefix", async () => {
