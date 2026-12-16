@@ -355,13 +355,15 @@ it("keeps thirty completions out of chat and surfaces the failed job once", asyn
   const { manager, dirs } = savedJobs(30);
   const { session, notices, call } = await start(30, manager);
   const signals = () => session.messages.filter((m) => m.role === "custom");
-  for (const end of [10, 20, 30]) {
-    dirs.slice(end - 10, end).forEach((dir) => publishResult(dir, dir === dirs[14] ? "9" : "0"));
-    await expect.poll(() => JSON.stringify(signals())).toContain("Background #" + end + ":");
-    const ids = signals().flatMap((m) =>
+  const ids = () =>
+    signals().flatMap((m) =>
       [...String(m.content).matchAll(/Background #(\d+):/g)].map((match) => Number(match[1])),
     );
-    expect(ids.toSorted((a, b) => a - b)).toEqual(Array.from({ length: end }, (_, i) => i + 1));
+  for (const end of [10, 20, 30]) {
+    dirs.slice(end - 10, end).forEach((dir) => publishResult(dir, dir === dirs[14] ? "9" : "0"));
+    const expected = new Set(Array.from({ length: end }, (_, i) => i + 1));
+    await expect.poll(() => new Set(ids())).toEqual(expected);
+    expect(ids()).toHaveLength(expected.size);
   }
   expect(signals().filter((m) => m.display)).toEqual([]);
   expect(notices).toHaveLength(1);
@@ -370,6 +372,8 @@ it("keeps thirty completions out of chat and surfaces the failed job once", asyn
   expect(session.messages.some((m) => m.role === "assistant")).toBe(false);
   for (let id = 1; id <= 30; id++)
     expect(await call("background", { id })).toContain("output-" + id);
+  expect(ids()).toHaveLength(30);
+  expect(notices).toHaveLength(1);
 });
 
 it("keeps the agent signal when the user opens /bg before delivery", async () => {
