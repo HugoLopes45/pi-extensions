@@ -61,7 +61,7 @@ Write one paragraph per line. Use `bash` for shell code blocks. Link to files ou
 1. Create `packages/<extension>/` with the same layout as the other packages: `extensions/index.ts` as the entry, modules in `src/`, tests in `test/`, and `README.md`, `CHANGELOG.md` and `LICENSE`.
 2. Copy `package.json` from another package, then change `name`, `description`, `keywords`, `homepage` and `repository.directory`. Keep `"version": "0.1.0"`, `"type": "module"`, the `check` and `prepublishOnly` scripts, `files`, the `pi` manifest and the Pi peer dependencies at `"*"`. Set `engines.pi` and all Pi development dependencies to `1.10.0`.
 3. Add `tsconfig.json` with `{"extends": "../../tsconfig.json", "include": ["extensions", "src", "test"]}`, and adjust `include` to the folders of the package.
-4. In the root `README.md`, add one row to the Extensions table, with `pi install npm:<extension>` in the Install column. CI fails when a public package has no such row.
+4. In the root `README.md`, add one row to the Extensions table, with `pi install npm:<extension>` in the Install column. Include the same command on its own line in the package README. CI checks both locations.
 5. Run `pnpm install` and `pnpm run verify`.
 
 The first npm version of a new package is published by hand, because the trusted publisher is configured in the package settings on npmjs.com, which exist only after a first publication. After it, configure the trusted publisher as described in [Releases](#releases); later versions are published by CI. CI also creates the missing tag and GitHub release of the version published by hand.
@@ -85,7 +85,18 @@ Configure each package's npm trusted publisher with this repository, `ci.yml` an
 
 To release one package, run `CI` manually on `main` and enter its exact public npm name. Check the planned package before approving the `npm` environment. A blank manual input runs checks only. Pushes to `main` still plan all pending releases.
 
-If the `Release` job fails after the npm publication, re-run the failed job: it skips the publication of a version that is already on npm, then creates the tag and the GitHub release.
+### Recover a failed release
+
+Check the failing step before retrying. A registry lookup returning 404 means the version was not found. A 404 on `PUT` during `npm publish` means publication failed, not that retrying is safe.
+
+1. Check the exact release with `npm view <package>@<version> dist.integrity`. Compare it with the approved archive before creating a tag.
+2. If the version is absent, confirm package ownership and run `npm trust list <package> --json` as a maintainer.
+3. Verify `HugoLopes45/pi-extensions`, workflow `ci.yml`, environment `npm` and the publish permission (`createPackage` in npm CLI JSON).
+4. Check the publisher's validation status on npmjs.com. A matching configuration alone does not prove that it is active.
+
+A [new trusted publisher](https://docs.npmjs.com/trusted-publishers/) must publish successfully within two days. An expired configuration requires replacement by the package owner. Do not retry an unchanged authorization failure.
+
+After fixing the cause, retry only the affected jobs. If npm already has the verified version, CI skips publication and creates the missing GitHub release and tag. Stop if the published archive differs.
 
 ## Provenance
 

@@ -2,7 +2,13 @@
 
 **Pi can continue a conversation while a download, build or test runs.**
 
-From the repository root:
+Install the published extension:
+
+```bash
+pi install npm:pi-hl-background
+```
+
+Alternatively, try the local checkout from the repository root without installing it:
 
 ```bash
 pi -e ./packages/pi-hl-background
