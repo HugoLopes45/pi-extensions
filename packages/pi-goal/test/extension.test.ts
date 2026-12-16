@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
+  createBashToolDefinition,
   type ExtensionFactory,
   type ExtensionUIContext,
   DefaultResourceLoader,
@@ -344,6 +345,35 @@ it("pauses and stales command proof when the user runs a shell command", async (
   expect(state()).toMatchObject({ status: "paused", checks: [{ stale: true }] });
 });
 
+it("does not accept an automatic background handoff as a completed check", async () => {
+  const { run, state } = await start({
+    extensions: [
+      (pi) => {
+        pi.registerTool({
+          name: "bash",
+          label: "Bash",
+          description: "Hand off long commands",
+          parameters: createBashToolDefinition(import.meta.dirname).parameters,
+          async execute() {
+            return {
+              content: [{ type: "text", text: "ready" }],
+              details: undefined,
+              structuredContent: { background: { id: 1, reason: "threshold" }, output: "ready" },
+            };
+          },
+        });
+      },
+    ],
+  });
+  await run(
+    "/goal Review\nChecks:\n- `printf ready`",
+    fauxAssistantMessage(fauxToolCall("bash", { command: "printf ready" })),
+    report(1, "Launched"),
+    report(0, "Still running"),
+  );
+  expect(state()).toMatchObject({ status: "blocked", reason: "Still running" });
+});
+
 it("restores a completed exact check only on a branch with its result", async () => {
   const { run, session, state } = await start();
   await run(
@@ -355,14 +385,44 @@ it("restores a completed exact check only on a branch with its result", async ()
   const result = branch.find(
     (e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "bash",
   );
-  if (!result) throw new Error("Missing check result");
-  expect(restore(state(), branch)?.status).toBe("complete");
+  if (result?.type !== "message" || result.message.role !== "toolResult")
+    throw new Error("Missing check result");
+  const completed = restore(state(), branch);
+  expect(completed?.status).toBe("complete");
+  // Older snapshots recorded the launch ID even when Bash returned before exit.
+  const legacy = { text: "`printf ready`", ref: result.id, callId: result.message.toolCallId };
+  expect(restore({ ...completed, checks: [legacy] }, branch)).toBeUndefined();
   expect(
     restore(
       state(),
       branch.filter((e) => e.id !== result.id),
     ),
   ).toBeUndefined();
+});
+
+it("resumes unfinished work after reload without trusting a legacy launch", async () => {
+  const { run, session, state } = await start();
+  const bash = () => fauxAssistantMessage(fauxToolCall("bash", { command: "printf ready" }));
+  await run(
+    "/goal Review\nDeliverables:\nFirst\nSecond\nChecks:\n`printf ready`",
+    report(1, "First done"),
+    bash(),
+    report(0, "Waiting"),
+  );
+  const branch = session.sessionManager.getBranch();
+  const blocked = restore(state(), branch);
+  const proof = blocked?.checks[0];
+  if (!blocked || !proof?.ref) throw new Error("Missing check result");
+  session.sessionManager.appendCustomEntry("hl-goal", {
+    ...blocked,
+    checks: [{ text: proof.text, ref: proof.ref, callId: proof.callId }],
+  });
+  await session.reload();
+  await run("/goal resume", report(2, "Too early"), bash(), report(2, "Fresh check"));
+  expect(state()).toMatchObject({
+    status: "complete",
+    items: [{ evidence: "First done" }, { evidence: "Fresh check" }],
+  });
 });
 
 it("lets the model see a warning before stopping a repeated batch", async () => {

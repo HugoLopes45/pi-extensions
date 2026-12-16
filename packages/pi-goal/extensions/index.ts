@@ -23,6 +23,7 @@ const usageSchema = Type.Object({
   used: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
   lastTool: Type.Optional(Type.String({ maxLength: 2000 })),
 });
+const successfulExit = Type.Object({ exit_code: Type.Literal(0) });
 const readOnlyTools = new Set(["read", "ls", "find", "grep", "goal"]);
 function latestTool(branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>) {
   for (let i = branch.length - 1; i >= 0; i--) {
@@ -333,7 +334,9 @@ export default function goalExtension(pi: ExtensionAPI) {
     if (goal?.status !== "active" || event.toolName !== "bash") return;
     const cmd = event.input.command;
     if (typeof cmd === "string" && goal.checks.some((c) => checkCommand(c.text) === cmd)) {
-      if (!event.isError) executed = { id: event.toolCallId, command: cmd };
+      // A background handoff succeeds before the command has an exit code.
+      if (!event.isError && Value.Check(successfulExit, event.structuredContent))
+        executed = { id: event.toolCallId, command: cmd };
       return;
     }
     // A later tool_call handler may have changed a declared check into a mutation.

@@ -10,7 +10,10 @@ export function observeCommand(goal: Goal, value: string, ref: string, callId: s
   const index = goal.checks.findIndex((check) => command(check.text) === value);
   const check = goal.checks[index];
   if (!check) return goal;
-  return { ...goal, checks: goal.checks.with(index, { text: check.text, ref, callId }) };
+  return {
+    ...goal,
+    checks: goal.checks.with(index, { text: check.text, ref, callId, exitCode: 0 }),
+  };
 }
 
 export function invalidate(goal: Goal): Goal {

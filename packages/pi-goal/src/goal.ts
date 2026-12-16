@@ -16,6 +16,7 @@ const schema = Type.Object({
     Type.Object({
       ...proof,
       callId: Type.Optional(line),
+      exitCode: Type.Optional(Type.Literal(0)),
       confirmed: Type.Optional(Type.Literal(true)),
     }),
     {
@@ -63,10 +64,16 @@ function validItem(item: Goal["items"][number], branch: readonly SessionEntry[])
 
 export function restore(data: unknown, branch: readonly SessionEntry[] = []): Goal | undefined {
   if (!data || typeof data !== "object") return;
-  const state = { constraints: [], checks: [], ...data };
+  const state: unknown = { constraints: [], checks: [], ...data };
   if (!Value.Check(schema, state)) return;
   if (!consistent(state)) return;
   if (!state.items.every((item) => validItem(item, branch)) || !validChecks(state, branch)) return;
+  // Pi does not persist structuredContent. Older snapshots can prove launch but not completion.
+  const unproven = (check: Goal["checks"][number]) => check.ref && check.exitCode === undefined;
+  if (state.checks.some(unproven)) {
+    if (state.status === "complete") return;
+    state.checks = state.checks.map((check) => (unproven(check) ? { text: check.text } : check));
+  }
   return state;
 }
 
