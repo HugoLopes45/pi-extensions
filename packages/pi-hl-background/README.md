@@ -18,7 +18,7 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 
 ## Quick start
 
-Use Node.js 22.19 or later and the Node.js distribution of Pi 1.7.0 or later on macOS or Linux. No tmux or external timeout utility is required.
+Use Node.js 22.19 or later and the Node.js distribution of Pi 1.10.0 on macOS or Linux. No tmux or external timeout utility is required.
 
 1. Load the extension without another Bash replacement.
 2. Ask Pi to run `sleep 45; echo finished` with Bash. After 30 seconds the tool returns a job number.

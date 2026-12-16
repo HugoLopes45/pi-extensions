@@ -20,7 +20,7 @@ pi install npm:pi-hl-lsp
 
 ## Quick start
 
-1. Install the package with Pi 1.9.0 or later and Node.js 22.19 or later.
+1. Install the package with Pi 1.10.0 and Node.js 22.19 or later.
 2. Open a trusted project, run `/hl-lsp-setup`, and select a language server you trust.
 3. Open `/hl-lsp` to review settings. Enable LSP and allow project execution only if you trust the server and project.
 4. Ask Pi for the definition of a symbol in a source file. Use `hl_lsp_status` to inspect the server.

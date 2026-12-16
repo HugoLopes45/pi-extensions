@@ -22,7 +22,7 @@ Ask Pi for the work itself. The model can start a plan without a command. If it 
 
 ## Quick start
 
-Use Node.js 22.19 or later and Pi 1.9.0 or later.
+Use Node.js 22.19 or later and Pi 1.10.0.
 
 1. Load the extension without another tool named `todo`.
 2. Ask Pi: "Reproduce the parser bug, fix it, and add a regression test."

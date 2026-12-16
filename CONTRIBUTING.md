@@ -23,7 +23,7 @@ Lint rules apply to source and tests alike, including the `typescript/no-unsafe-
 
 Each package must declare `"type": "module"` in its `package.json`; otherwise, TypeScript `NodeNext` treats its `.ts` files as CommonJS and rejects `import` and `export`.
 
-`.github/workflows/ci.yml` runs `pnpm run verify` on Node 22 and 24, checks each package against its minimum Pi version and the latest Pi, with every `@earendil-works/*` package of that Pi release pinned, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
+`.github/workflows/ci.yml` runs `pnpm run verify` on Node 22 and 24, checks that every package targets exactly Pi 1.10.0, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
 
 ## Rules
 
@@ -59,7 +59,7 @@ Write one paragraph per line. Use `bash` for shell code blocks. Link to files ou
 ## Add an extension
 
 1. Create `packages/<extension>/` with the same layout as the other packages: `extensions/index.ts` as the entry, modules in `src/`, tests in `test/`, and `README.md`, `CHANGELOG.md` and `LICENSE`.
-2. Copy `package.json` from another package, then change `name`, `description`, `keywords`, `homepage` and `repository.directory`. Keep `"version": "0.1.0"`, `"type": "module"`, the `check` and `prepublishOnly` scripts, `files`, the `pi` manifest and the Pi peer dependencies at `"*"`. Set `engines.pi` to the oldest supported Pi, for example `">=1.5.1"`: CI checks the package on that version and on the latest.
+2. Copy `package.json` from another package, then change `name`, `description`, `keywords`, `homepage` and `repository.directory`. Keep `"version": "0.1.0"`, `"type": "module"`, the `check` and `prepublishOnly` scripts, `files`, the `pi` manifest and the Pi peer dependencies at `"*"`. Set `engines.pi` and all Pi development dependencies to `1.10.0`.
 3. Add `tsconfig.json` with `{"extends": "../../tsconfig.json", "include": ["extensions", "src", "test"]}`, and adjust `include` to the folders of the package.
 4. In the root `README.md`, add one row to the Extensions table, with `pi install npm:<extension>` in the Install column. CI fails when a public package has no such row.
 5. Run `pnpm install` and `pnpm run verify`.

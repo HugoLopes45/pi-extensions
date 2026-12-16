@@ -34,9 +34,9 @@
     "pi-hl-utils": "workspace:*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.9.0",
-    "@earendil-works/pi-coding-agent": "^1.9.0",
-    "@earendil-works/pi-tui": "^1.9.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^26.6.11",
     "@vscode/debugprotocol": "^1.68.0",
     "fast-check": "^4.11.0",
@@ -54,7 +54,7 @@
   ],
   "engines": {
     "node": ">=22.19.0",
-    "pi": ">=1.5.2"
+    "pi": "1.10.0"
   },
   "pi": {
     "extensions": [

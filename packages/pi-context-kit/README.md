@@ -75,7 +75,7 @@ In a long session, the conversation fills the context window. File reads and com
 
 ## Quick start
 
-You need Pi 1.0.3 or later and Node.js 22.19 or later.
+You need Pi 1.10.0 and Node.js 22.19 or later.
 
 1. Install the package with the command above.
 2. Restart Pi.
