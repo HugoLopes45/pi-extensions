@@ -53,6 +53,7 @@ function searchPage(
   const offset = clamp(options.offset, 0, Number.MAX_SAFE_INTEGER, 0);
   const limit = clamp(options.limit, 1, MAX_RESULTS, DEFAULT_RESULTS);
   const page: string[] = [];
+  const recallIds = new Map<string, string>();
   let matches = 0;
   // Visit originals first so only the requested page needs snippets, even across the boundary.
   for (const copies of [false, true]) {
@@ -61,14 +62,25 @@ function searchPage(
       if (index === undefined || index < 0) continue;
       const item = indexed[i];
       if (!item || isRecallResult(item.entry) !== copies) continue;
-      const { entry, text } = item;
       matches++;
       if (matches > offset && page.length < limit) {
-        page.push(`${entry.id} ${entryLabel(entry)}: ${snippet(text, index)}`);
+        page.push(formatHit(item.entry, item.text, index, copies ? recallIds : undefined));
       }
     }
   }
   return formatPage(page, offset, matches);
+}
+
+function formatHit(
+  entry: SessionEntry,
+  text: string,
+  index: number,
+  recallIds?: Map<string, string>,
+) {
+  const same = recallIds?.get(text);
+  if (same) return `${entry.id} = ${same}`;
+  recallIds?.set(text, entry.id);
+  return `${entry.id} ${entryLabel(entry)}: ${snippet(text, index)}`;
 }
 
 function formatPage(page: string[], offset: number, matches: number): string {
