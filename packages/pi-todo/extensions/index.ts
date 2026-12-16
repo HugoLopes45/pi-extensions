@@ -23,6 +23,7 @@ import {
   replay,
   update,
   validTitle,
+  isInit,
   type Args,
   type Task,
 } from "../src/todo-session.js";
@@ -218,10 +219,15 @@ export default function todo(pi: ExtensionAPI) {
   function inform(content: string) {
     pi.sendMessage({ customType: key, content, display: false }, { triggerTurn: false });
   }
-  pi.on("session_compact", () => {
-    if (!pi.getActiveTools().includes("todo")) return;
-    const content = recoveryNote(tasks);
-    if (content) inform(content);
+  pi.on("session_compact", (_event, ctx) => {
+    if (!valid || !pi.getActiveTools().includes("todo")) return;
+    if (
+      tasks.size ||
+      ctx.sessionManager
+        .getBranch()
+        .some((entry) => entry.type === "custom" && entry.customType === key && isInit(entry.data))
+    )
+      inform(recoveryNote(tasks));
   });
   function apply(args: Args, ctx: ExtensionContext) {
     if (!valid) throw new Error(invalidJournal);
@@ -229,19 +235,27 @@ export default function todo(pi: ExtensionAPI) {
     if (cycle) cycle.roundsLeft = 0;
     if (args.action === "list") {
       if (cycle) cycle.edits = 0;
-      return { ...page(result, args.offset, args.history), expanded: undefined };
+      return {
+        ...page(result, args.offset, args.history),
+        expanded: undefined,
+      };
     }
-    const changed = result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
-    if (changed.length) {
-      pi.appendEntry(key, changed);
-      if (cycle) cycle = { roundsLeft: 0, edits: 0, nudges: 0 };
-      for (const task of changed) tasks.set(task.id, task);
-      show(ctx, key, tasks);
-    }
+    record(result, args.action === "init", ctx);
     return {
-      ...acknowledgement(result, args.action),
+      ...(result.length ? acknowledgement(result, args.action) : { text: "Todo list cleared." }),
       data: { tasks: result },
     };
+  }
+  function record(result: Task[], init: boolean, ctx: ExtensionContext) {
+    const changed = init
+      ? result
+      : result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
+    if (!init && !changed.length) return;
+    pi.appendEntry(key, init ? { init: changed } : changed);
+    if (cycle) cycle = { roundsLeft: 0, edits: 0, nudges: 0 };
+    if (init) tasks.clear();
+    for (const task of changed) tasks.set(task.id, task);
+    show(ctx, key, tasks);
   }
   pi.registerCommand("todo", {
     description: "Manage open tasks, view /todo expand or use /todo start|done <id>",
@@ -303,7 +317,7 @@ export default function todo(pi: ExtensionAPI) {
       "Use todo for 3+ steps or requested checklists. Batch all items with the first work call. Mark verified tasks done by id. Never use a separate turn.",
     ],
     description:
-      "add: tasks, optional phase; auto-advances. block (waiting) and fail (attempt failed) need reason. Use start before done for either. rename needs title. update batches edits. list: open unless history=true.",
+      "init: replace the current objective with tasks ([] clears). add: append only within this objective. Both accept phase. block (waiting) and fail (attempt failed) need reason. Use start before done for either. rename needs title. update batches edits. list: open unless history=true.",
     parameters,
     outputSchema,
     annotations: {

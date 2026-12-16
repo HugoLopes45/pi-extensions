@@ -103,6 +103,36 @@ it("returns only the completed task and its newly active successor", async () =>
   );
 });
 
+it("replaces only the current objective and preserves its sibling branch", async () => {
+  const { session, call } = await start();
+  await call({ action: "add", tasks: ["Previous", "Old pending"] });
+  const point = session.sessionManager.getLeafId();
+  if (!point) throw new Error("Missing branch point");
+  expect(await call({ action: "init", tasks: ["New"] })).toBe("1 active: New");
+  await call({ action: "add", tasks: ["Check"] });
+  await session.reload();
+  expect(await call({ action: "list", history: true })).toBe("1 active: New\n2 pending: Check");
+  expect(await call({ action: "init", tasks: [] })).toBe("Todo list cleared.");
+  await session.reload();
+  expect(await call({ action: "list", history: true })).toBe("No tasks.");
+  await session.navigateTree(point);
+  expect(await call({ action: "list" })).toBe("1 active: Previous\n2 pending: Old pending");
+});
+
+it("restores an initialized journal without treating corrupt entries as a reset", async () => {
+  const { session, call } = await start();
+  session.sessionManager.appendCustomEntry("hl-todo", {
+    init: [{ id: 1, title: "Existing", status: "active" }],
+  });
+  await session.reload();
+  expect(await call({ action: "list" })).toBe("1 active: Existing");
+  session.sessionManager.appendCustomEntry("hl-todo", {
+    init: [{ id: 1, title: "Forged", status: "done" }],
+  });
+  await session.reload();
+  expect(await call({ action: "init", tasks: [] })).toContain("Invalid todo journal");
+});
+
 it("restores only the selected branch after reload and tree navigation", async () => {
   const { session, call } = await start();
   await call({ action: "add", tasks: ["Check output"] });
@@ -155,6 +185,16 @@ async function compactWithStalePlan({ session, faux }: Awaited<ReturnType<typeof
     .find((entry) => entry.type === "custom_message" && entry.customType === "hl-todo");
   return note?.type === "custom_message" ? note.content : undefined;
 }
+
+it("corrects a stale summary after an explicit clear and reload", async () => {
+  const runtime = await start();
+  await runtime.call({ action: "init", tasks: ["Check migrations"] });
+  await runtime.call({ action: "init", tasks: [] });
+  await runtime.session.reload();
+  expect(await compactWithStalePlan(runtime)).toContain(
+    "No open tasks. Task status is not proof of delivery.",
+  );
+});
 
 it("keeps the first snapshot intact and corrects stale task status after another compaction", async () => {
   const runtime = await start();
