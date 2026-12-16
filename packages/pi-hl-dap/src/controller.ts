@@ -1827,18 +1827,20 @@ export class DapController {
   ): Promise<void> {
     const { startupMs, requestMs } = this.options.settings.timeouts;
     let attached: DapTarget | undefined;
+    let startupFailure: Error | undefined;
     const client = await active.rootClient.connectTargetChannel({
       onReverseRequest: (nested) =>
         this.handleReverseRequest(nested, active.debuggeeProcesses, () => active, undefined),
       onFailure: (error) => {
-        if (attached !== undefined) this.removeChildSession(active, attached, error);
+        // A failed handshake is reported by dapChildSession, not as a second runtime loss.
+        if (attached === undefined) startupFailure = error;
+        else this.removeChildSession(active, attached, error);
       },
     });
     if (!this.isCurrentActive(active) || this.isStopping(active)) {
       await this.detachStoppedChannel(client);
     }
     const target = dapTarget(client, child.name ?? child.description, true);
-    attached = target;
     active.children.add(target);
     active.unsubscribeEvents.add(
       client.onEvent((event) => this.handleDapEvent(active, event, "child", target)),
@@ -1869,6 +1871,8 @@ export class DapController {
       }
       const launchResult = await launchOutcome;
       if (launchResult.kind === "failure") throw launchResult.error;
+      if (startupFailure) throw startupFailure;
+      attached = target;
     } catch (cause) {
       this.removeChildSession(active, target);
       throw cause;

@@ -1069,7 +1069,8 @@ export class DapConnection {
   async detach(alreadyTerminated = false): Promise<void> {
     this.disposePromise ??= Promise.resolve().then(async () => {
       const args = { terminateDebuggee: false };
-      if (alreadyTerminated || this.child !== undefined)
+      // fail() already destroyed the target socket. Only a live child can acknowledge disconnect.
+      if (alreadyTerminated || this.child !== undefined || this.failure !== undefined)
         return this.performShutdown([["disconnect", args]]);
       try {
         await this.request("disconnect", args, {

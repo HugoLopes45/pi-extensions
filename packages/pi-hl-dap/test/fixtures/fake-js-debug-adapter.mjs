@@ -606,7 +606,28 @@ const server = createServer((socket) => {
   }
   const name = pendingChildNames.shift() ?? "unexpected";
   const idBase = (childNames.indexOf(name) + 1) * 100;
-  channel(socket, (message, send) => handleChildMessage(message, send, name, idBase));
+  channel(socket, (message, send) => {
+    if (
+      process.env.FAKE_CHILD_END === "initialize" &&
+      message.command === "initialize" &&
+      name === "worker-a"
+    ) {
+      liveChildren--;
+      socket.end();
+      return;
+    }
+    if (
+      process.env.FAKE_CHILD_END === "eof" &&
+      message.command === "continue" &&
+      liveChildren === 2
+    ) {
+      liveChildren--;
+      respond(send, message);
+      socket.end();
+      return;
+    }
+    handleChildMessage(message, send, name, idBase);
+  });
   record({ event: "connect", role: "child", name });
 });
 
