@@ -327,6 +327,52 @@ it("does not credit a command rewritten by another extension", async () => {
   expect(state()).toMatchObject({ status: "blocked", reason: "No matching check" });
 });
 
+it("requires fresh proof after a rewritten check fails another declared check", async () => {
+  const commands: string[] = [];
+  const { run, state } = await start({
+    extensions: [
+      (pi) => {
+        pi.on("tool_call", (event) => {
+          if (event.toolName === "bash" && commands.length === 1) event.input.command = "check-b";
+        });
+        pi.registerTool({
+          ...createBashToolDefinition(import.meta.dirname),
+          async execute(_id, args) {
+            commands.push(args.command);
+            if (commands.length === 2) throw new Error("Check B failed");
+            return {
+              content: [{ type: "text", text: "passed" }],
+              details: undefined,
+              structuredContent: { exit_code: 0, output: "passed" },
+            };
+          },
+        });
+      },
+    ],
+  });
+  const bash = (command: string) => fauxAssistantMessage(fauxToolCall("bash", { command }));
+  await run(
+    "/goal Review\nChecks:\n- `check-a`\n- `check-b`",
+    bash("check-b"),
+    () => {
+      expect(state()).toMatchObject({ checks: [{}, { exitCode: 0 }] });
+      return bash("check-a");
+    },
+    () => {
+      expect(state()).toMatchObject({ checks: [{}, { stale: true }] });
+      return bash("check-a");
+    },
+    report(1, "Premature"),
+    bash("check-b"),
+    report(1, "Both checks passed again"),
+  );
+  expect(commands).toEqual(["check-b", "check-b", "check-a", "check-b"]);
+  expect(state()).toMatchObject({
+    status: "complete",
+    items: [{ evidence: "Both checks passed again" }],
+  });
+});
+
 it("pauses and stales command proof when the user runs a shell command", async () => {
   const { run, state, session } = await start();
   await run(
