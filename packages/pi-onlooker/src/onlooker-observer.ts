@@ -868,10 +868,10 @@ export class OnlookerObserver {
           const queued = new FindingHistory();
           for (const pending of this.pendingFindings.keys()) queued.remember(pending);
           active.findings = selectFindings(
-            supported.filter(
-              (finding) => this.delivered.accepts(finding) && queued.accepts(finding),
-            ),
+            supported,
             this.limits.maxFindingsPerReview,
+            this.delivered,
+            queued,
           );
           this.dropped.unsupported += unsupported.length;
           const text = unsupported.length

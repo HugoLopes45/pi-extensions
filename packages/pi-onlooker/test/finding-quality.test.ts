@@ -338,6 +338,159 @@ it.each([true, false])(
   },
 );
 
+const parserAlert = {
+  severity: "blocker" as const,
+  message: "Validate parser.ts.",
+  evidence: { quote: "parser.ts" },
+};
+const parserIssue = {
+  target: "parser.ts",
+  defect: "validation",
+  fix: "validate input",
+};
+const labeledParser = { ...parserAlert, issue: parserIssue };
+
+it.each([true, false])("mixed material ranks, legacy first: %s", (legacyFirst) => {
+  const first = legacyFirst ? parserAlert : labeledParser;
+  const second = legacyFirst ? labeledParser : parserAlert;
+  const history = new FindingHistory();
+  const ranks = ["nit", "concern", "blocker"] as const;
+  for (const [i, severity] of ranks.entries()) {
+    const prior = { ...first, severity };
+    history.clear();
+    history.remember(prior);
+    for (const [j, next] of ranks.entries()) {
+      const candidate = { ...second, severity: next };
+      expect.soft(history.accepts(candidate)).toBe(j > i);
+      const winner = (i === j && legacyFirst) || j > i ? candidate : prior;
+      expect.soft(selectFindings([prior, candidate], 4)).toEqual([winner]);
+    }
+  }
+  const otherProof = { ...second, evidence: { quote: "lexer.ts" } };
+  expect(history.accepts(otherProof)).toBe(true);
+  expect(selectFindings([first, otherProof], 4)).toEqual([first, otherProof]);
+});
+
+it.each([true, false])(
+  "mixed material report before the cutoff, legacy first: %s",
+  async (legacyFirst) => {
+    const pair = legacyFirst ? [parserAlert, labeledParser] : [labeledParser, parserAlert];
+    const rest = ["lexer.ts", "reader.ts", "writer.ts"].map((target) => ({
+      ...parserAlert,
+      message: `Validate ${target}.`,
+      evidence: { quote: target },
+    }));
+    globalThis.onlookerObserverTest = longSessionStream({}, [], {
+      report: (review) => ({
+        findings:
+          review === 1
+            ? [...pair, ...rest, ...Array.from({ length: 27 }, () => ({ ...parserAlert }))]
+            : [],
+      }),
+    });
+    const { session, observer } = await observe({});
+    await session.prompt("Check parser.ts lexer.ts reader.ts writer.ts");
+    expect(delivered(session)).toHaveLength(4);
+    expect(delivered(session)[3]).toContain("writer.ts");
+    expect(observer.status.lastError).toBeNull();
+  },
+);
+
+it("rejects a mixed material report exceeding 32 raw entries", async () => {
+  const requests: PrivateRequest[] = [];
+  globalThis.onlookerObserverTest = longSessionStream({}, requests, {
+    report: (review) => ({
+      findings: review === 1 ? Array.from({ length: 33 }, () => ({ ...parserAlert })) : [],
+    }),
+  });
+  const { session } = await observe({});
+  await session.prompt("Check parser.ts");
+  const rejection = requests[1]?.messages.at(-1);
+  expect(rejection).toMatchObject({ role: "toolResult", isError: true });
+  expect(JSON.stringify(rejection)).toContain("Invalid Onlooker report");
+  expect(delivered(session)).toHaveLength(0);
+});
+
+it.each([true, false])(
+  "mixed material history and restore, legacy first: %s",
+  async (legacyFirst) => {
+    let current = legacyFirst ? parserAlert : labeledParser;
+    globalThis.onlookerObserverTest = longSessionStream({}, [], {
+      report: () => ({ findings: [current] }),
+    });
+    const { session, observer } = await observe({});
+    await session.prompt("Check parser.ts");
+    expect(delivered(session)).toHaveLength(1);
+    current = legacyFirst ? labeledParser : parserAlert;
+    observer.reset();
+    await session.prompt("Revisit parser.ts");
+    expect.soft(delivered(session)).toHaveLength(1);
+    await session.prompt("Check parser.ts again");
+    expect(delivered(session)).toHaveLength(1);
+    expect(observer.status.lastError).toBeNull();
+  },
+);
+
+it("checks mixed material history before collapsing candidates with different proofs", () => {
+  const history = new FindingHistory();
+  history.remember(parserAlert);
+  const fresh = { ...labeledParser, evidence: { quote: "input.ts" } };
+  expect(selectFindings([labeledParser, fresh], 4, history)).toEqual([fresh]);
+  expect(selectFindings([fresh, labeledParser], 4, history)).toEqual([fresh]);
+});
+
+it.each(["concern", "blocker"] as const)(
+  "keeps mixed material ambiguity after filtering a prior %s",
+  (severity) => {
+    const history = new FindingHistory();
+    const legacy = {
+      ...parserAlert,
+      message: "Missing validation.",
+      evidence: { quote: "shared" },
+    };
+    const parser = {
+      ...legacy,
+      severity: "concern" as const,
+      issue: parserIssue,
+    };
+    const lexer = { ...parser, issue: { ...parserIssue, target: "lexer.ts" } };
+    history.remember({ ...parser, severity });
+    for (const group of [
+      [legacy, parser, lexer],
+      [lexer, parser, legacy],
+      [parser, legacy, lexer],
+    ]) {
+      expect.soft(selectFindings(group, 4, history)).toEqual(group.filter((f) => f !== parser));
+    }
+  },
+);
+
+it("mixed material proof does not join distinct explicit targets", () => {
+  const other = {
+    ...labeledParser,
+    issue: { ...parserIssue, target: "lexer.ts" },
+  };
+  const previous = new FindingHistory();
+  previous.remember(labeledParser);
+  previous.remember(other);
+  expect(previous.accepts(parserAlert)).toBe(true);
+  const escalated = new FindingHistory();
+  escalated.remember({ ...labeledParser, severity: "concern" });
+  escalated.remember(parserAlert);
+  expect(escalated.accepts(labeledParser)).toBe(false);
+  expect(escalated.accepts(other)).toBe(true);
+  for (const pair of [
+    [parserAlert, labeledParser, other],
+    [labeledParser, parserAlert, other],
+    [labeledParser, other, parserAlert],
+  ]) {
+    expect(selectFindings(pair, 4)).toEqual([labeledParser, other]);
+    const history = new FindingHistory();
+    history.remember(parserAlert);
+    expect(selectFindings(pair, 4, history)).toEqual([labeledParser, other]);
+  }
+});
+
 it.each(["batch", "later", "restore"])(
   "keeps identically worded blockers for different targets: %s",
   async (mode) => {
