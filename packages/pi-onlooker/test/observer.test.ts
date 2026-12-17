@@ -136,7 +136,7 @@ it("queues a streaming nit without steering the active agent", async () => {
             name: "onlooker_report",
             arguments: {
               findings:
-                reviews === 1
+                reviews <= 2
                   ? [
                       {
                         severity: "nit",
@@ -1542,6 +1542,7 @@ it("a Concern found before settlement continues the same run", async () => {
 it("disabled observation leaves the ordered native tools, prompt and conversation unchanged", async () => {
   const { session } = await createSdkHarness([]);
   const stream = session.agent.streamFunction;
+  const convert = session.agent.convertToLlm;
   const tools = structuredClone(session.getAllTools());
   const prompt = session.systemPrompt;
   const messages = structuredClone(session.messages);
@@ -1569,6 +1570,7 @@ it("disabled observation leaves the ordered native tools, prompt and conversatio
   expect(observer.dispose()).toBe(disposal);
   await disposal;
   expect(session.agent.streamFunction).toBe(stream);
+  expect(session.agent.convertToLlm).toBe(convert);
 });
 
 it("prioritizes consultation after the active Review and promptly cancels queued asks", async () => {

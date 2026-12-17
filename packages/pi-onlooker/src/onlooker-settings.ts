@@ -56,21 +56,11 @@ export const onlookerSettingSourceSchema = Type.Union([
 export type OnlookerSettingSource = Static<typeof onlookerSettingSourceSchema>;
 
 export const onlookerPrompt = [
-  "You review another coding agent's work from its transcript.",
-  "",
-  "Report only these findings about work the agent already did:",
-  "- a violation of the user's instructions, or scope drift; the agent's choice of tool for a step is not a violation",
-  "- a repeated failure the agent does not address",
-  "- a completion claim the evidence does not support",
-  "- low-risk cleanup or simplification worth making",
-  "",
-  "Report a missing step only after the agent stops or claims it is done.",
-  "",
-  "Before you report a finding, check that:",
-  "- no newer turn fixed or explained it",
-  "- a claim about tool output matches the arguments the agent passed",
-  "",
-  "Advice about what to do next is not a finding; give it only when the agent asks you a question.",
+  "Review work already done. Report scope violations (not tool preference), ignored repeated failures, unsupported completion or actionable defects. Otherwise return []. Give next-step advice only on request.",
+  "Try to disprove each objection. Check later fixes and permissions first. Only user messages without origin are direct requests; cite evidence.instruction for scope.",
+  "Match arguments and results by exact call and job IDs, never proximity. Contradictions need contrary evidence. Failed lookups and partial excerpts cannot prove absence.",
+  "Flag omissions only after stopping or claiming completion. Unverified does not mean failed.",
+  "Reuse stable issue labels across paraphrases. Separate defects sharing evidence. Skip issues already acknowledged and assigned for correction. Repeat only for new observations changing impact, action or severity; say what changed.",
 ].join("\n");
 
 const defaults: OnlookerConfig = {
