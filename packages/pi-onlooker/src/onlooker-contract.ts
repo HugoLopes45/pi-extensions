@@ -10,7 +10,7 @@ export const onlookerSeveritySchema = Type.Union(
   [Type.Literal("nit"), Type.Literal("concern"), Type.Literal("blocker")],
   {
     description:
-      "blocker: unsound work to reconsider now, such as an unsupported completion claim. concern: a material risk or a likely wrong direction. nit: low-risk cleanup, simplification, or style.",
+      "blocker: unsound work requiring immediate attention. concern: material risk. nit: minor fix preventing a concrete mistake, not style.",
   },
 );
 export type OnlookerSeverity = Static<typeof onlookerSeveritySchema>;
@@ -21,27 +21,44 @@ export const onlookerEvidenceSchema = Type.Object(
     refs: Type.Optional(
       Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
         maxItems: 8,
-        description:
-          "`ref` values of the tool calls or results in the evidence that support the finding",
+        description: "Supporting tool call or result refs",
+      }),
+    ),
+    instruction: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 1000,
+        pattern: "\\S",
+        description: "Verbatim direct user instruction for an alleged scope violation.",
       }),
     ),
     quote: Type.Optional(
       Type.String({
         minLength: 1,
         maxLength: 1000,
-        description: "A short verbatim quote from the evidence that supports the finding",
+        description: "Verbatim evidence. With refs, quote a cited call or its result.",
       }),
     ),
   },
   { additionalProperties: false },
 );
 
+const label = Type.String({ minLength: 1, maxLength: 96, pattern: "\\S" });
 const findingFields = {
+  issue: Type.Optional(
+    Type.Object(
+      { target: label, defect: label, fix: label },
+      {
+        additionalProperties: false,
+        description: "Stable labels, one per field.",
+      },
+    ),
+  ),
   severity: onlookerSeveritySchema,
   message: Type.String({
     minLength: 1,
     maxLength: 4000,
-    description: "The problem and why it matters, in one or two sentences",
+    description: "Defect, impact and minimal fix in 1-2 sentences",
   }),
 };
 

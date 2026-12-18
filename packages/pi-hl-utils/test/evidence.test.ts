@@ -115,6 +115,26 @@ describe("evidence projection", () => {
     );
   });
 
+  it("keeps a genuine user and an identical custom message at the same timestamp distinct", () => {
+    const content = [{ type: "text" as const, text: "Same words" }];
+    const user = { role: "user" as const, content, timestamp: 12 };
+    const feedback = {
+      role: "custom" as const,
+      customType: "pi-onlooker",
+      content,
+      display: true,
+      timestamp: 12,
+    };
+    expect(messageOrigins([user, user], [feedback, user], (type) => type)).toEqual([
+      "pi-onlooker",
+      "user",
+    ]);
+    expect(messageOrigins([user, user], [user, feedback], (type) => type)).toEqual([
+      "user",
+      "pi-onlooker",
+    ]);
+  });
+
   it("keeps messages that share a timestamp apart by content, then by order", () => {
     const custom = (content: string) =>
       ({ role: "custom", customType: "note", content, display: true, timestamp: 7 }) as const;
@@ -132,6 +152,11 @@ describe("evidence projection", () => {
     ).toEqual(["custom", "user"]);
     // One exact match leaves the remaining source to the one rewritten message.
     expect(messageOrigins([user("changed"), user("hello")], sources)).toEqual(["custom", "user"]);
+    // With provenance checks, rewritten content cannot establish human authorization.
+    expect(messageOrigins([user("a"), user("b")], sources, () => "custom")).toEqual([
+      "custom",
+      "unknown",
+    ]);
     // Nothing exact: the k-th unmatched message takes the k-th unused source.
     expect(messageOrigins([user("a"), user("b")], sources)).toEqual(["custom", "user"]);
     expect(messageOrigins([user("a"), user("b"), user("c")], sources)).toEqual([

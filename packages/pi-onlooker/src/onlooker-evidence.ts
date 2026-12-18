@@ -167,8 +167,11 @@ export function selectContextSeed(
     const cached = projected[unit];
     if (cached) return cached;
     const items: EvidenceItem[] = [];
-    for (const message of messages.slice(start, end)) {
-      const item = projectEvidenceItem(message, options);
+    for (const [offset, message] of messages.slice(start, end).entries()) {
+      const item = projectEvidenceItem(message, {
+        ...options,
+        userOrigins: options.userOrigins?.slice(start + offset, start + offset + 1),
+      });
       if (item) items.push(item);
     }
     projected[unit] = items;
