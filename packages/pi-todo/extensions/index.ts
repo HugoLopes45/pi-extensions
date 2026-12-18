@@ -111,7 +111,10 @@ function unfinished(tasks: Iterable<Task>) {
     .filter(([, count]) => count > 0)
     .map(([label, count]) => `${count} ${label}`);
   const next = active ? ` Next: #${active.id} ${active.title}` : "";
-  return { text: counts.join(", ") + "." + next, warning: remaining + failed > 0 };
+  return {
+    text: counts.join(", ") + "." + next,
+    warning: remaining + failed > 0,
+  };
 }
 
 export default function todo(pi: ExtensionAPI) {
@@ -133,7 +136,7 @@ export default function todo(pi: ExtensionAPI) {
   pi.on("session_start", restore);
   pi.on("session_tree", restore);
 
-  let cycle: { roundsLeft: number; edits: number; nudges: number } | undefined;
+  let cycle: { roundsLeft: number; workRounds: number; edits: number; nudges: number } | undefined;
   let completed = false;
   pi.on("before_agent_start", (event) => {
     completed = false;
@@ -141,6 +144,7 @@ export default function todo(pi: ExtensionAPI) {
       event.messageType === "user" && valid
         ? {
             roundsLeft: [...tasks.values()].some(isOpen) ? 0 : 3,
+            workRounds: 0,
             edits: 0,
             nudges: 0,
           }
@@ -179,7 +183,13 @@ export default function todo(pi: ExtensionAPI) {
       if (--cycle.roundsLeft) return;
       return planningReminder(event, ctx);
     }
-    if (cycle.edits < 12 || cycle.nudges >= 2 || !pi.getActiveTools().includes("todo")) return;
+    return progressReminder(event);
+  });
+  function progressReminder(event: TurnEndEvent) {
+    if (!cycle || cycle.nudges >= 2 || !pi.getActiveTools().includes("todo")) return;
+    if (event.toolResults.some((result) => !result.isError && result.toolName !== "todo"))
+      cycle.workRounds++;
+    if (cycle.edits < 12 && (cycle.nudges || cycle.workRounds < 12)) return;
     cycle.edits = 0;
     const work = openTasks(tasks).filter(actionable);
     const [active] = work;
@@ -190,7 +200,7 @@ export default function todo(pi: ExtensionAPI) {
       "hl-todo-progress",
       `Actionable tasks still open: ${work.length}. If verified, use todo {"action":"done","id":${active.id}} alongside your next action.\n${work.slice(0, 2).map(line).join("\n")}`,
     );
-  });
+  }
   pi.on("agent_settled", (event, ctx) => {
     if (
       !cycle ||
@@ -234,7 +244,7 @@ export default function todo(pi: ExtensionAPI) {
     const result = update(tasks, args);
     if (cycle) cycle.roundsLeft = 0;
     if (args.action === "list") {
-      if (cycle) cycle.edits = 0;
+      if (cycle) cycle.edits = cycle.workRounds = 0;
       return {
         ...page(result, args.offset, args.history),
         expanded: undefined,
@@ -252,10 +262,10 @@ export default function todo(pi: ExtensionAPI) {
       : result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
     if (!init && !changed.length) return;
     pi.appendEntry(key, init ? { init: changed } : changed);
-    if (cycle) cycle = { roundsLeft: 0, edits: 0, nudges: 0 };
+    if (cycle) cycle = { roundsLeft: 0, workRounds: 0, edits: 0, nudges: 0 };
     if (init) tasks.clear();
     for (const task of changed) tasks.set(task.id, task);
-    show(ctx, key, tasks);
+    show(ctx, key, tasks, init ? [] : changed);
   }
   pi.registerCommand("todo", {
     description: "Manage open tasks, view /todo expand or use /todo start|done <id>",
