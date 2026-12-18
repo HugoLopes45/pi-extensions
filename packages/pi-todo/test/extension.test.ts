@@ -382,10 +382,11 @@ it("closes the last phase, not the last selected task's phase", async () => {
   await call({ action: "done", id: 1 });
   expect(render(80).slice(1)).toEqual([
     "├─ A 1/2",
-    "│  ├─ ✓ #1 A1",
     "│  └─ ● #2 A2",
-    "└─ B 0/1",
-    "   └─ ○ #3 B1",
+    "├─ B 0/1",
+    "│  └─ ○ #3 B1",
+    "└─ A",
+    "   └─ ✓ #1 A1",
   ]);
 });
 
@@ -453,6 +454,42 @@ it.each(["done", "cancel"])("rejects a journal that reopens work after %s", asyn
   expect(await call({ action: "list" })).toContain("Invalid todo journal");
 });
 
+it("puts the active task first and signals edits outside the preview", async () => {
+  const { call, render, tui } = await widgetSession();
+  vi.spyOn(tui.terminal, "rows", "get").mockReturnValue(44);
+  await call({
+    action: "init",
+    tasks: Array.from({ length: 22 }, (_, i) => `Step ${i + 1}`),
+  });
+  await call({ action: "start", id: 22 });
+  const before = render(110);
+  expect
+    .soft(
+      before
+        .filter((row) => row.includes("#"))
+        .slice(0, 2)
+        .join(" "),
+    )
+    .toMatch(/● #22 .*○ #1 /);
+  expect.soft(before.join(" ").match(/0\/22/g)).toHaveLength(1);
+  await call({ action: "rename", id: 12, title: "Inspect" });
+  expect.soft(render(110)[0]).toContain("#12");
+  await call({ action: "rename", id: 12, title: "Review" });
+  expect.soft(render(110)[0]).toContain("Review");
+  await call({
+    action: "update",
+    updates: Array.from({ length: 20 }, (_, i) => ({
+      action: "done",
+      id: i + 1,
+    })),
+  });
+  const rows = render(110);
+  expect(rows.filter((row) => row.includes("✓"))).toHaveLength(1);
+  expect(rows[0]).toContain("20/22 done");
+  expect(rows.join(" ")).toMatch(/● #22 .*○ #21 /);
+  expectLinesFitWidth(render(60), 60);
+});
+
 it("reuses unchanged frames but refreshes on invalidation, resize and task edits", async () => {
   const { call, frame, invalidate } = await widgetSession();
   await call({ action: "add", tasks: ["Check", "Report"] });
@@ -485,7 +522,8 @@ it("counts issues beyond the preview and includes them even after many pending t
   });
   const rows = render(100);
   expect(rows[0]).toContain("1/49 done · 1 failed · 2 blocked");
-  expect(rows[1]).toContain("Build 1/49");
+  expect(rows[1]).toBe("└─ Build");
+  expect(rows.join(" ").match(/1\/49/g)).toHaveLength(1);
   expect(rows.join(" ")).toContain("✗ #45");
   expect(rows.join(" ")).toContain("! #46");
   expect(rows.join(" ")).toContain("✓ #49");
@@ -566,12 +604,12 @@ it("groups task states under their phases without counting cancellations", async
   expect(render(100)).toEqual([
     "Todo 1/5 done · 1 failed · 1 blocked · /todo",
     "├─ Build 1/3",
-    "│  ├─ ✓ #1 Compile",
     "│  ├─ ● #2 Test",
-    "│  └─ ○ #3 Package",
+    "│  ├─ ○ #3 Package",
+    "│  └─ ✓ #1 Compile",
     "└─ Release 0/2",
-    "   ├─ ! #4 Ship · Approval",
     "   ├─ ✗ #5 Notify · Timeout",
+    "   ├─ ! #4 Ship · Approval",
     "   └─ ■ #6 Archive",
   ]);
 });
@@ -1219,6 +1257,38 @@ it("adds one hidden planning hint after three successful tool rounds without a n
   expect(agent.session.messages.filter((m) => m.role === "custom")).toMatchObject([
     { display: false },
   ]);
+});
+
+it("nudges once after twelve successful work rounds, including bash and codemode", async () => {
+  const agent = await start();
+  await agent.call({ action: "init", tasks: ["Review"] });
+  agent.session.setActiveToolsByName(["todo", "read", "bash", "codemode"]);
+  const requests = await work(agent, [
+    ...Array.from({ length: 10 }, readStep),
+    fauxAssistantMessage(fauxToolCall("bash", { command: "true" })),
+    fauxAssistantMessage(fauxToolCall("codemode", { code: "return 1" })),
+    ...Array.from({ length: 12 }, readStep),
+  ]);
+  expect(requests).toHaveLength(25);
+  expect(requests[11]?.join("")).not.toContain("still open");
+  expect(requests[12]?.join("")).toContain("still open");
+  expect(requests.at(-1)?.filter((m) => m.includes("still open"))).toHaveLength(1);
+  expectStablePrefix(requests);
+});
+
+it("resets work rounds on list and shares the edit reminder budget", async () => {
+  const agent = await start();
+  await agent.call({ action: "init", tasks: ["Review"] });
+  const requests = await work(agent, [
+    ...Array.from({ length: 11 }, readStep),
+    fauxAssistantMessage(fauxToolCall("todo", { action: "list" })),
+    ...Array.from({ length: 11 }, readStep),
+    writes(12),
+    ...Array.from({ length: 12 }, readStep),
+  ]);
+  expect(requests[23]?.join("")).not.toContain("still open");
+  expect(requests[24]?.filter((m) => m.includes("still open"))).toHaveLength(1);
+  expect(requests.at(-1)?.filter((m) => m.includes("still open"))).toHaveLength(1);
 });
 
 it("stays silent with an existing plan", async () => {

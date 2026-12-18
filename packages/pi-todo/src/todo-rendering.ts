@@ -26,10 +26,16 @@ export function acknowledgement(tasks: Task[], action: string) {
   const last = tasks.at(-1);
   const expanded = tasks.map(line).join("\n");
   if (action === "add" && first && second && last && tasks.length > 2)
-    return { text: `${line(first)}\n${second.id}-${last.id} pending`, expanded };
+    return {
+      text: `${line(first)}\n${second.id}-${last.id} pending`,
+      expanded,
+    };
   if (expanded.length <= 2048) return { text: expanded };
   const active = tasks.find((t) => t.status === "active");
-  return { text: `Updated ${tasks.length} tasks.` + (active ? "\n" + line(active) : ""), expanded };
+  return {
+    text: `Updated ${tasks.length} tasks.` + (active ? "\n" + line(active) : ""),
+    expanded,
+  };
 }
 
 export function page(tasks: Task[], offset = 0, history = false) {
@@ -64,7 +70,12 @@ export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
     : text;
 }
 
-export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<number, Task>) {
+export function show(
+  ctx: ExtensionContext,
+  key: string,
+  tasks: ReadonlyMap<number, Task>,
+  changed: Task[] = [],
+) {
   if (!ctx.hasUI) return;
   const open = openTasks(tasks);
   const focus = open[0];
@@ -110,11 +121,13 @@ export function show(ctx: ExtensionContext, key: string, tasks: ReadonlyMap<numb
       // Two tasks in different phases need two headers and two task rows.
       const budget = Math.max(4, Math.min(10, Math.floor(height / 4)) - 1);
       const visible = preview(candidates, budget);
+      const hidden = changed.find((task) => !visible.includes(task));
       const counts = joinInline(theme, [
         count + " done",
         failed ? theme.fg("error", failed + " failed") : undefined,
         blocked ? theme.fg("warning", blocked + " blocked") : undefined,
         size > visible.length ? "+" + (size - visible.length) + " hidden" : undefined,
+        hidden ? `updated #${hidden.id} ${hidden.title}` : undefined,
         size > visible.length ? "/todo expand" : "/todo",
       ]);
       const rows = treeRows(theme, visible, totals, row);
@@ -138,15 +151,16 @@ function treeRows(
   totals: Map<Task["phase"], string>,
   row: (task: Task) => string,
 ) {
-  const groups = Map.groupBy(visible, (task) => task.phase);
+  const groups = Map.groupBy(visible, groupKey(visible));
+  const seen = new Set<Task["phase"]>();
   let remaining = groups.size;
   const rows: string[] = [];
-  for (const [phase, items] of groups) {
+  for (const items of groups.values()) {
+    const phase = items[0]?.phase;
     const last = --remaining === 0;
-    items.sort((a, b) => a.id - b.id);
-    rows.push(
-      theme.fg("muted", (last ? "└─ " : "├─ ") + (phase ?? "Tasks") + " " + totals.get(phase)),
-    );
+    const suffix = totals.size > 1 && !seen.has(phase) ? " " + totals.get(phase) : "";
+    seen.add(phase);
+    rows.push(theme.fg("muted", (last ? "└─ " : "├─ ") + (phase ?? "Tasks") + suffix));
     for (const task of items) {
       const indent = (last ? "   " : "│  ") + (task === items.at(-1) ? "└─ " : "├─ ");
       rows.push(theme.fg("dim", indent) + row(task));
@@ -155,13 +169,21 @@ function treeRows(
   return rows;
 }
 
-function preview(candidates: Set<Task>, budget: number) {
+// A cross-phase successor must precede any history from the active phase.
+function groupKey(tasks: Task[]) {
+  const split = tasks[0]?.phase !== tasks[1]?.phase;
+  return (task: Task) => (split && task === tasks[0] ? task : task.phase);
+}
+
+function preview(candidates: Task[], budget: number) {
   const visible: Task[] = [];
-  const phases = new Set<Task["phase"]>();
+  const key = groupKey(candidates);
+  const phases = new Set<ReturnType<typeof key>>();
   for (const task of candidates) {
-    const cost = phases.has(task.phase) ? 1 : 2;
+    const group = key(task);
+    const cost = phases.has(group) ? 1 : 2;
     if (cost > budget) continue;
-    phases.add(task.phase);
+    phases.add(group);
     visible.push(task);
     budget -= cost;
     if (!budget) break;
@@ -181,7 +203,7 @@ function progress(counts: Progress | undefined) {
 function summarize(tasks: ReadonlyMap<number, Task>, open: Task[]) {
   const totals = new Map<Task["phase"], Progress>();
   const overall = { done: 0, total: 0 };
-  const recent: Task[] = [];
+  let lastCancelled: Task | undefined;
   let lastDone: Task | undefined;
   const issues = { failed: 0, blocked: 0 };
   let failure: Task | undefined;
@@ -192,8 +214,10 @@ function summarize(tasks: ReadonlyMap<number, Task>, open: Task[]) {
       phase = { done: 0, total: 0 };
       totals.set(task.phase, phase);
     }
-    if (task.id > tasks.size - 9) recent.push(task);
-    if (task.status === "cancelled") continue;
+    if (task.status === "cancelled") {
+      lastCancelled = task;
+      continue;
+    }
     phase.total++;
     overall.total++;
     if (task.status === "done") {
@@ -211,17 +235,15 @@ function summarize(tasks: ReadonlyMap<number, Task>, open: Task[]) {
     }
   }
   const candidates = new Set(
-    [
-      ...open.slice(0, 2),
-      failure,
-      blocker,
-      lastDone,
-      ...open.slice(0, 9),
-      ...recent.toReversed(),
-    ].filter((task) => task !== undefined),
+    [...open.slice(0, 2), failure, blocker, lastDone, ...open.slice(0, 9), lastCancelled].filter(
+      (task) => task !== undefined,
+    ),
   );
-  const labels = new Map(
-    Array.from(candidates, ({ phase }) => [phase, progress(totals.get(phase))]),
-  );
-  return { totals: labels, count: progress(overall), ...issues, candidates };
+  const labels = new Map(Array.from(totals, ([phase, counts]) => [phase, progress(counts)]));
+  return {
+    totals: labels,
+    count: progress(overall),
+    ...issues,
+    candidates: [...candidates],
+  };
 }

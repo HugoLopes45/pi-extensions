@@ -17,7 +17,7 @@ Ask Pi for the work itself. The model can start a plan without a command. If it 
 ## Why pi-todo
 
 - Add a batch with an optional phase. Update one task without rewriting the plan.
-- See tasks grouped by phase above the editor. The preview prioritizes the current task and its successor. Small terminals show the active phase inline after the task ID.
+- See tasks grouped by phase above the editor. The preview shows the active task first, then its successor, and at most one completed task. It reports blockers and failures and flags the first changed task outside the preview when space permits. A single phase shares the overall counter. Small terminals show the active phase inline after the task ID.
 - Distinguish a failed attempt from a blocked task. The preview disappears when no work remains.
 
 ## Quick start
@@ -39,7 +39,7 @@ Use Node.js 22.19 or later and Pi 1.10.0.
 
 ## How it works
 
-Use `init` with task titles to replace the current objective, or with `tasks: []` to clear it. Use `add` to continue the same objective. Earlier branches remain available through `/tree`.
+Use `init` with task titles to replace the current objective, or with `tasks: []` to clear it. Use `add` to continue the same objective. Each `init` restarts IDs at 1. Use the IDs returned for the new objective. An old ID can refer to a different task. Earlier branches remain available through `/tree`.
 
 Pi gives the model one tool, `todo`, and suggests using it for requested checklists or three or more meaningful steps. The model decides when to use it. Expand a grouped change to see all its original titles, even after later edits. The model still receives the compact reply. Errors stay visible.
 
@@ -47,7 +47,7 @@ When a user request finishes, the interactive UI reports actionable, failed and 
 
 If a request starts without open tasks, Pi can send one hidden reminder per branch. It waits for three rounds with at least one successful tool call each. Parallel calls count as one round. Using `todo` suppresses the reminder for that request. The reminder does not start a turn or force a plan.
 
-After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. Shell and `eval` calls do not count. Reading the list restarts the interval. A task change or a new user request resets the two-reminder limit. Blocked and failed tasks do not trigger reminders.
+After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. If no progress reminder has appeared, 12 successful work rounds also trigger one reminder. A round counts once if any non-Todo tool succeeds, including shell or codemode. This fallback shares the same budget and restarts the edit interval. Reading the list restarts both intervals. A task change or a new user request resets the two-reminder limit. Blocked and failed tasks do not trigger reminders.
 
 The first task starts automatically. Completing, blocking, failing or cancelling the active task starts the next pending task in its phase, then the earliest pending task elsewhere.
 
