@@ -2,6 +2,12 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 1.0.1
+
+### Patch Changes
+
+- Keep previous advice out of review evidence, check attributed instructions and tool citations, and hold minor suggestions until the final review. Preserve immediate warnings and explicit consultations.
+
 ## 1.0.0
 
 ### Major Changes
