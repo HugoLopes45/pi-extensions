@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 
@@ -58,6 +60,12 @@ export function pullResult(report: unknown) {
   return observationOf(report.items, false);
 }
 
+// Keep full-message identity internal without retaining unbounded server text.
+const fingerprints = new WeakMap<object, string>();
+export function messageIdentity(item: { message: string }) {
+  return fingerprints.get(item) ?? item.message;
+}
+
 function observationOf(list: Static<typeof diagnosticList>, unversioned: boolean) {
   const ordered = errorsFirst(list);
   const diagnostics = ordered.slice(0, shownLimit).map((item) => {
@@ -66,7 +74,7 @@ function observationOf(list: Static<typeof diagnosticList>, unversioned: boolean
       throw new Error("Invalid diagnostic range");
     }
     const message = bounded(item.message, { maxBytes: 512, maxLines: 8 });
-    return {
+    const diagnostic = {
       message: message.content,
       truncated: message.truncated,
       code: typeof item.code === "string" && !stringCode.test(item.code) ? undefined : item.code,
@@ -76,6 +84,12 @@ function observationOf(list: Static<typeof diagnosticList>, unversioned: boolean
         end: { line: end.line, character: end.character },
       },
     };
+    if (message.truncated)
+      fingerprints.set(
+        diagnostic,
+        createHash("sha256").update(item.message, "utf16le").digest("hex"),
+      );
+    return diagnostic;
   });
   return {
     outcome: unversioned ? ("partial" as const) : ("completed" as const),
@@ -107,7 +121,13 @@ export function settledObservation(report: Report): Observation {
 export function unionObservation(pulled: Observation, pushed: Observation): Observation {
   const seen = new Set<string>();
   const unique = [...pulled.diagnostics, ...pushed.diagnostics].filter((item) => {
-    const key = JSON.stringify([item.range, item.severity, item.code, item.message]);
+    const key = JSON.stringify([
+      item.range,
+      item.severity,
+      item.code,
+      item.truncated,
+      messageIdentity(item),
+    ]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

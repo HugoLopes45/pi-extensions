@@ -443,6 +443,14 @@ it("does not match a symbol inside a longer identifier", async () => {
   );
 });
 
+it("only selects whole Unicode identifiers without changing UTF-16 offsets", async () => {
+  const { instance, file } = await controller("echo-position");
+  await writeFile(file, "été 𐐀té té́ té");
+  expect(await instance.query("hover", file, { line: 1, symbol: "té" })).toMatchObject({
+    text: "0:13",
+  });
+});
+
 it("resolves a line in a CR-only file", async () => {
   const { instance, file } = await controller("echo-position");
   await writeFile(file, "a\rconst value = 1;");

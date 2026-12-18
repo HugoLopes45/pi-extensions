@@ -23,6 +23,7 @@ import { detectLanguages, findServer } from "./detect.js";
 import {
   busyObservation,
   diagnosticResult,
+  messageIdentity,
   pullResult,
   settledObservation,
   unchangedObservation,
@@ -54,7 +55,7 @@ import {
 import { resolveRoute, serverDefinitions, type Route, type ServerDefinition } from "./routing.js";
 import { LanguageServer, type Initialization } from "./server.js";
 import { type LspSettings, type ServerConfig } from "./settings.js";
-import { bounded, isIdentifierCharacter } from "./text.js";
+import { bounded, wholeIdentifier } from "./text.js";
 
 export type Operation =
   | "hover"
@@ -182,11 +183,7 @@ function symbolCharacter(line: string, symbol: string): number {
   if (symbol.length === 0) throw new Error("Symbol must not be empty");
   const matches: number[] = [];
   for (let index = line.indexOf(symbol); index !== -1; index = line.indexOf(symbol, index + 1))
-    if (
-      !isIdentifierCharacter(line[index - 1]) &&
-      !isIdentifierCharacter(line[index + symbol.length])
-    )
-      matches.push(index);
+    if (wholeIdentifier(line, index, symbol.length)) matches.push(index);
   const [first] = matches;
   if (first === undefined)
     throw new Error(`Symbol "${symbol}" is not on the line: ${line.slice(0, 200)}`);
@@ -900,7 +897,7 @@ async function callerFiles(
   await instance.client.settled(signal, budgetMs);
   const textDocument = { uri: document.uri };
   const symbols = await instance.client.request(method.symbols, { textDocument }, signal);
-  const positions = touchedSymbols(symbols, lines, context);
+  const { positions, limited } = touchedSymbols(symbols, lines, context);
   const responses = await Promise.allSettled(
     positions
       .slice(0, limit)
@@ -922,6 +919,7 @@ async function callerFiles(
   }
   return {
     files: [...files],
+    limited,
     omitted:
       positions.length - responses.filter((response) => response.status === "fulfilled").length,
   };
@@ -939,7 +937,8 @@ function errorLocations(diagnostics: Diagnostic[], text: string): Baseline {
     locations.set(item, {
       key: JSON.stringify([
         item.code,
-        item.message,
+        item.truncated,
+        messageIdentity(item),
         anchor,
         character,
         end.line - line,
@@ -1348,7 +1347,7 @@ export class LspController {
   ) {
     const touched = touchedLines(document, input);
     if (!touched || (!touched.lines.length && !touched.context.length)) return;
-    const { files, omitted } = await callerFiles(
+    const { files, omitted, limited } = await callerFiles(
       instance,
       document,
       touched,
@@ -1356,6 +1355,7 @@ export class LspController {
       limit,
       this.halfTimeoutMs,
     );
+    if (limited) batch.notes.push("hl-lsp: caller checks incomplete: symbol limit exceeded");
     if (omitted) batch.notes.push(`hl-lsp: references omitted for ${omitted} more symbols`);
     const candidates = files.slice(0, limit - 1);
     if (files.length > candidates.length)
