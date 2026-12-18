@@ -76,11 +76,17 @@ Values are JSON, so put text in quotes: `/onlooker set model "anthropic/claude-h
 
 After the agent finishes a turn, the Onlooker reviews it. Each finding has a severity:
 
-| Severity  | Use                                 | Effect                                      |
-| --------- | ----------------------------------- | ------------------------------------------- |
-| `blocker` | Wrong or unsafe work, false claims. | Steers the running agent.                   |
-| `concern` | A real risk or a likely wrong path. | Steers the running agent.                   |
-| `nit`     | Small, low-risk cleanup.            | Added to the conversation without steering. |
+| Severity  | Use                                      | Effect                                 |
+| --------- | ---------------------------------------- | -------------------------------------- |
+| `blocker` | Wrong or unsafe work, false claims.      | Steers the running agent.              |
+| `concern` | A real risk or a likely wrong path.      | Steers the running agent.              |
+| `nit`     | Minor fix preventing a concrete mistake. | Added at request end without steering. |
+
+Only the review covering the final turn can deliver a nit. Earlier suggestions expire when work continues. Onlooker checks for later fixes and permissions before reporting, and distinguishes missing verification from evidence of failure.
+
+Previous interventions and corrective prompts stay in the agent's conversation but cannot serve as new review evidence. Quotes must match a single supplied field. A quote paired with tool references must match a cited call or result. The optional instruction citation must match direct user text. Onlooker shows a bounded excerpt as a prior user quote. Without that field, it cannot verify attribution from prose alone.
+
+Onlooker remembers delivered messages on the selected branch and allows higher-severity warnings. Explicit targets and defects distinguish identical wording. Older entries without labels use message matching. Across formats, matches require the same wording and proof within the last 64 distinct proofs. With one matching identity, the highest severity wins before the delivery limit. A shared proof does not merge distinct explicit targets. For minor advice it also compares the last 64 distinct target and defect pairs, even if the suggested fix changes. Different labels can still miss a repeat. Citation checks cannot establish whether the conclusion is true.
 
 Steering is Pi's native message queue: the agent reads the finding at its next step, without an abort. Findings are advice: the agent decides whether each applies. After a Concern or Blocker, in an interactive session, the Onlooker starts one hidden turn when the run ends (a Corrective Turn): the agent decides what to do with the findings, then continues your task. Set `correct` to `false` to turn this off. The Onlooker never blocks a tool and never overrides you. Failures pause it while the agent continues, except an exhausted consultation quota. A Review that ends without a report first gets one reminder to report.
 

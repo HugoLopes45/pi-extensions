@@ -167,6 +167,8 @@ export interface LongSessionOptions {
   hangSummaries?: boolean;
   /** Error message for the first observed response, such as a retryable provider error. */
   firstError?: string;
+  /** Final statement made by the observed agent, separate from the reviewer response. */
+  statement?: () => string;
   /** Reasoning prepended to every observed agent response. */
   thinking?: string;
   /** Delay the response to a Review request, such as until the observed agent moves on. */
@@ -245,6 +247,7 @@ export function longSessionStream(
     return undefined;
   }
   function planTurn(context: Context, message: Message): void {
+    if (options.statement) message.content = [{ type: "text", text: options.statement() }];
     const start = context.messages.findLastIndex((entry) => entry.role === "user");
     const request = context.messages[start];
     const text = request?.role === "user" ? JSON.stringify(request.content) : "";

@@ -393,11 +393,9 @@ it.each([
     const third = seedPayload(privateRequests[2]);
     expect(third.header).toContain("Incremental update.");
     const thirdMessages = received(privateRequests[2]);
-    expect(thirdMessages).toHaveLength(5);
-    expect(thirdMessages[0]).toBe(
-      'user:Onlooker concern: The lexer change lacks a test.\n[observed through turn 4; quote: "Done"]',
-    );
-    expect(thirdMessages[1]).toBe("user:Request 3.");
+    expect(thirdMessages).toHaveLength(4);
+    expect(thirdMessages[0]).toBe("user:Request 3.");
+    expect(thirdMessages.join("\n")).not.toContain("Onlooker concern:");
     expect(thirdMessages.at(-1)).toBe("assistant:Done");
     // Prior findings survive: the repeated Concern is not delivered twice.
     const delivered = session.messages.flatMap((message) =>
@@ -524,6 +522,33 @@ it("reseeds instead of pausing when Onlooker Session compaction times out", asyn
   expect(privateRequests[2]?.messages).toHaveLength(1);
   expect(observer.status.spend.reviews.count).toBe(3);
   expect(observer.status.spend.compactions.count).toBe(1);
+});
+
+it("keeps consecutive consultations near the cap and compacts after the next review", async () => {
+  const requests: PrivateRequest[] = [];
+  const summaries: Context[] = [];
+  globalThis.onlookerObserverTest = longSessionStream({}, requests, {
+    summaries,
+    reportContextTokens: true,
+  });
+  const { session, observer } = await observe(
+    { maxSessionTokens: 4000 },
+    { compaction: { enabled: false, keepRecentTokens: 1000 } },
+  );
+  await session.prompt("Review the parser.");
+  const initial = summaries.length;
+  for (const question of ["What changed?", "What remains?"]) {
+    await expect(observer.consult(question + " " + "pad ".repeat(1600))).resolves.toBe("Done");
+  }
+  expect(summaries).toHaveLength(initial);
+  await session.prompt("Continue.");
+  expect(requests).toHaveLength(4);
+  expect(summaries).toHaveLength(initial + 1);
+  expect(observer.status.spend).toMatchObject({
+    reviews: { calls: 2 },
+    consultations: { calls: 2 },
+    evidence: { seeds: 1 },
+  });
 });
 
 it("accounts Reviews, consultations and compactions separately in status", async () => {

@@ -13,7 +13,7 @@ import type {
 import { errorText } from "pi-hl-utils/errors";
 import {
   cappedResults,
-  evidenceText,
+  evidenceFields,
   evidenceTools,
   type EvidenceMessage,
 } from "pi-hl-utils/evidence";
@@ -46,7 +46,7 @@ import {
   selectContextSeed,
   type ProjectionOptions,
 } from "./onlooker-evidence.js";
-import { checkEvidence, normalized, selectFindings, severityRank } from "./onlooker-findings.js";
+import { checkEvidence, FindingHistory, selectFindings, supersedes } from "./onlooker-findings.js";
 import {
   createOnlookerSession,
   disposeOnlookerSession,
@@ -298,6 +298,10 @@ function declinedCompaction(cause: unknown): boolean {
   return /^(?:Nothing to compact|Already compacted)\b/.test(message);
 }
 
+function citation(text: string) {
+  return JSON.stringify(text.length > 120 ? text.slice(0, 120) + "…" : text);
+}
+
 /** Coalesced native review work; it never owns the observed tools, prompt, or agent loop. */
 export class OnlookerObserver {
   private snapshot: ObservedSnapshot | undefined;
@@ -336,18 +340,24 @@ export class OnlookerObserver {
   /** Tool-Call References supplied to the current Onlooker Session, with their tool names. */
   private readonly suppliedRefs = new Map<string, string>();
   /** Text of the evidence supplied to the current Onlooker Session; reported quotes must occur in it. */
-  private suppliedText = "";
+  private readonly suppliedText: string[] = [];
+  private readonly instructions: string[] = [];
+  private readonly toolFields = new Map<string, string[]>();
   /** Findings dropped for this observer's lifetime, by reason. */
   private readonly dropped: OnlookerDroppedFindings = {
     unsupported: 0,
     invalidReviews: 0,
   };
-  private readonly delivered = new Map<string, number>();
+  private readonly delivered = new FindingHistory();
+  private readonly minor = new Map<OnlookerFinding, Review>();
+  private settledThrough = 0;
   private unsafeEnding = false;
   private corrections = 0;
   private pendingCorrection = false;
   private correcting: Promise<void> | undefined;
   private readonly cleanups = new Set<Promise<void>>();
+  private readonly originalConvert: AgentSession["agent"]["convertToLlm"];
+  private readonly captureConvert: AgentSession["agent"]["convertToLlm"];
   private readonly originalStream: AgentSession["agent"]["streamFunction"];
   private readonly captureStream: AgentSession["agent"]["streamFunction"];
   private readonly unsubscribe: () => void;
@@ -363,6 +373,19 @@ export class OnlookerObserver {
     this.config = structuredClone(config);
     this.limits = { ...defaultLimits, ...options.limits };
     this.restoreDedupe();
+    // Pi rebuilds journal timestamps independently of queued steering. Pair each request
+    // with its actual pre-conversion messages, not the later persisted state.
+    const sources = new WeakMap<Context["messages"], AgentSession["messages"]>();
+    this.originalConvert = observed.agent.convertToLlm;
+    this.captureConvert = (messages) => {
+      const converted = this.originalConvert(messages);
+      const record = (result: Context["messages"]) => {
+        sources.set(result, messages);
+        return result;
+      };
+      return Array.isArray(converted) ? record(converted) : converted.then(record);
+    };
+    observed.agent.convertToLlm = this.captureConvert;
     this.originalStream = observed.agent.streamFunction;
     this.captureStream = (model, context, streamOptions) => {
       if (!this.closed && this.config.enabled) {
@@ -371,14 +394,20 @@ export class OnlookerObserver {
           // Pi carries the prompt and tool deltas as system messages. Replay them into the
           // current state and copy tool declarations, never execute callbacks.
           const messages = context.messages.filter((message) => message.role !== "system");
+          const origins = messageOrigins(
+            messages,
+            sources.get(context.messages) ?? observed.agent.state.messages,
+            (type) =>
+              type === "pi-onlooker" || type === "pi-onlooker-continuation" ? "onlooker" : "custom",
+          );
           this.snapshot = structuredClone({
             systemPrompt: piAi.getCurrentSystemPrompt(context.messages),
             tools: piAi.getCurrentTools(context.messages).map((tool) => {
               const { name, description, parameters } = piAi.toToolDeclaration(tool);
               return { name, description, parameters };
             }),
-            messages,
-            origins: messageOrigins(messages, observed.agent.state.messages),
+            messages: messages.filter((_, index) => origins[index] !== "onlooker"),
+            origins: origins.filter((origin) => origin !== "onlooker"),
           });
         } catch {
           this.fail("Onlooker cannot capture this model context safely");
@@ -396,10 +425,16 @@ export class OnlookerObserver {
         this.config.enabled &&
         !this.closed &&
         !this.error
-      )
+      ) {
+        this.settledThrough = this.completed;
         this.markDue();
-      if (event.type === "message_end" && Value.Check(adviceMessageSchema, event.message))
-        this.pendingFindings.delete(event.message.details);
+      }
+      if (
+        event.type === "message_end" &&
+        Value.Check(adviceMessageSchema, event.message) &&
+        this.pendingFindings.delete(event.message.details)
+      )
+        this.delivered.remember(event.message.details);
     });
     // Core subscriptions are awaited after AgentSession's own persistence/extension listener.
     this.unsubscribe = observed.agent.subscribe(async (event, signal) => {
@@ -429,6 +464,7 @@ export class OnlookerObserver {
     )
       this.unsafeEnding = true;
     this.completed++;
+    this.minor.clear();
     // `request` waits for agent_end; a failed tool call is reviewed at once under any cadence.
     // Under `turn`, a turn that only read joins the backlog for the next Review to cover.
     if (this.turnNeedsReview(event)) this.markDue();
@@ -510,11 +546,7 @@ export class OnlookerObserver {
         entry.customType === "pi-onlooker" &&
         Value.Check(onlookerFindingSchema, entry.details)
       ) {
-        const key = normalized(entry.details.message);
-        this.delivered.set(
-          key,
-          Math.max(this.delivered.get(key) ?? 0, severityRank[entry.details.severity]),
-        );
+        this.delivered.remember(entry.details);
       }
     }
   }
@@ -644,15 +676,21 @@ export class OnlookerObserver {
     this.supplied = undefined;
     this.suppliedBoundary = undefined;
     this.suppliedRefs.clear();
-    this.suppliedText = "";
+    this.suppliedText.length = 0;
+    this.instructions.length = 0;
+    this.toolFields.clear();
     return runtime;
   }
 
   /** The observed history the Onlooker Session holds is unchanged, so new evidence extends it. */
-  private stable(operation: OnlookerOperation, snapshot: Context): boolean {
+  private stable(operation: OnlookerOperation, snapshot: ObservedSnapshot): boolean {
     return Boolean(
       this.supplied &&
       isDeepStrictEqual(operation.boundary, this.suppliedBoundary) &&
+      isDeepStrictEqual(
+        snapshot.origins.slice(0, this.supplied.origins.length),
+        this.supplied.origins,
+      ) &&
       isDeepStrictEqual(
         snapshot.messages.slice(0, this.supplied.messages.length),
         this.supplied.messages,
@@ -692,8 +730,9 @@ export class OnlookerObserver {
    * calibrated estimate is of the evidence the Onlooker receives. Pure in the settings, so repeated projections of the
    * same messages are byte-identical.
    */
-  private projection(): ProjectionOptions {
+  private projection(userOrigins?: readonly string[]): ProjectionOptions {
     return {
+      userOrigins,
       toolResultCap: {
         limit: this.limits.maxToolResultChars,
         marker: (omitted) =>
@@ -711,11 +750,16 @@ export class OnlookerObserver {
   }
 
   /** Whether the evidence not yet supplied fits the Context Seed budget, in reported tokens. */
-  private fits(runtime: AgentSessionRuntime, snapshot: Context): boolean {
+  private fits(runtime: AgentSessionRuntime, snapshot: ObservedSnapshot): boolean {
     const supplied = this.supplied?.messages.length ?? 0;
     const setup = this.changedSetup(snapshot);
     return (
-      (evidenceTokens(projectEvidence(snapshot.messages.slice(supplied), this.projection())) +
+      (evidenceTokens(
+        projectEvidence(
+          snapshot.messages.slice(supplied),
+          this.projection(snapshot.origins.slice(supplied)),
+        ),
+      ) +
         (setup ? Math.ceil(JSON.stringify(setup).length / 4) : 0)) *
         this.tokenFactor(runtime) <=
       (this.limits.seedBudgetTokens ?? seedBudget(runtime.session.model?.contextWindow))
@@ -724,7 +768,7 @@ export class OnlookerObserver {
 
   private async prepareOperation(
     operation: OnlookerOperation,
-    snapshot: Context,
+    snapshot: ObservedSnapshot,
   ): Promise<{ runtime: AgentSessionRuntime; stable: boolean } | undefined> {
     // A new Onlooker Session has seen nothing, so it always starts from a Context Seed; so does
     // one whose new evidence, gathered over several turns, exceeds the Context Seed budget.
@@ -818,8 +862,17 @@ export class OnlookerObserver {
             report.findings,
             this.suppliedRefs,
             this.suppliedText,
+            this.instructions,
+            this.toolFields,
           );
-          active.findings = selectFindings(supported, this.limits.maxFindingsPerReview);
+          const queued = new FindingHistory();
+          for (const pending of this.pendingFindings.keys()) queued.remember(pending);
+          active.findings = selectFindings(
+            supported,
+            this.limits.maxFindingsPerReview,
+            this.delivered,
+            queued,
+          );
           this.dropped.unsupported += unsupported.length;
           const text = unsupported.length
             ? `Review recorded. Dropped ${unsupported.length} ${unsupported.length === 1 ? "finding" : "findings"} citing no evidence or a Tool-Call Reference or quote absent from the supplied evidence: ${unsupported.map((finding) => JSON.stringify(finding.message.slice(0, 120))).join("; ")}. Cite a \`ref\` from the evidence or a verbatim quote.`
@@ -887,9 +940,30 @@ export class OnlookerObserver {
     return { runtime: this.runtime, stable };
   }
 
+  private indexToolFields(message: EvidenceMessage) {
+    if (message.role === "toolResult") {
+      this.toolFields.set(message.ref, [
+        ...(this.toolFields.get(message.ref) ?? []),
+        ...evidenceFields(message),
+      ]);
+    }
+    if (message.role !== "assistant") return;
+    for (const block of message.content) {
+      if (block.type === "toolCall")
+        this.toolFields.set(block.ref, evidenceFields({ role: "assistant", content: [block] }));
+    }
+  }
+
   private supply(messages: EvidenceMessage[]): void {
     for (const [ref, tool] of evidenceTools(messages)) this.suppliedRefs.set(ref, tool);
-    this.suppliedText += `\n${evidenceText(messages)}`;
+    for (const message of messages) {
+      this.indexToolFields(message);
+      const human = message.role === "user" && message.origin === undefined;
+      for (const field of evidenceFields(message)) {
+        this.suppliedText.push(field);
+        if (human) this.instructions.push(field);
+      }
+    }
   }
   /**
    * Review Evidence the Onlooker Session has not yet received, as prompt JSON ending with
@@ -906,7 +980,10 @@ export class OnlookerObserver {
     if (stable && this.supplied) {
       const fresh = snapshot.messages.slice(this.supplied.messages.length);
       const observedSetup = this.changedSetup(snapshot);
-      const { messages, images } = projectEvidence(fresh, this.projection());
+      const { messages, images } = projectEvidence(
+        fresh,
+        this.projection(snapshot.origins.slice(this.supplied.messages.length)),
+      );
       this.supply(messages);
       this.spend.evidence.cappedResults += cappedResults(fresh, this.projection().toolResultCap);
       return {
@@ -923,7 +1000,7 @@ export class OnlookerObserver {
     const seed = selectContextSeed(snapshot, {
       budgetTokens: estimateBudget - Math.ceil(JSON.stringify(extras).length / 4),
       origins: snapshot.origins,
-      ...this.projection(),
+      ...this.projection(snapshot.origins),
     });
     const { observedSetup, messages, images } = seed;
     this.supply(messages);
@@ -1224,17 +1301,36 @@ export class OnlookerObserver {
     }
   }
 
-  /** Delivered even when newer turns completed during the Review: the agent judges staleness. */
+  /** Only the review covering the final turn can confirm a nit. */
+  private async flushMinor() {
+    for (const [finding, review] of this.minor) {
+      if (review.through !== this.settledThrough) continue;
+      this.minor.delete(finding);
+      if (this.unsafeEnding || !this.current(review) || !this.delivered.accepts(finding)) continue;
+      await this.send(finding, review, review.through);
+    }
+  }
+
+  /** Material warnings bypass the minor queue. */
   private async deliver(
     findings: readonly OnlookerFinding[],
     review: Review,
     through: number,
   ): Promise<void> {
-    const fresh = findings.filter((finding) => {
-      const deliveredRank = this.delivered.get(normalized(finding.message)) ?? 0;
-      return severityRank[finding.severity] > deliveredRank;
-    });
-    for (const finding of fresh) if (!(await this.send(finding, review, through))) return;
+    for (const finding of findings) {
+      if (!this.current(review)) return;
+      if (finding.severity === "nit") {
+        if (this.unsafeEnding || through !== this.completed) continue;
+        if (findings.some((other) => other.severity !== "nit" && supersedes(other, finding)))
+          continue;
+        if (through !== this.settledThrough) {
+          this.minor.set(finding, review);
+          continue;
+        }
+      }
+      if (!(await this.send(finding, review, through))) return;
+    }
+    await this.flushMinor();
   }
   /**
    * The model-visible text of a finding. The agent reads only this text, so it states which
@@ -1249,16 +1345,13 @@ export class OnlookerObserver {
       provenance.push(
         `evidence: ${refs.map((ref) => `${this.suppliedRefs.get(ref)}#${ref}`).join(", ")}`,
       );
-    const quote = finding.evidence?.quote;
-    if (quote)
-      provenance.push(
-        `quote: ${JSON.stringify(quote.length > 120 ? `${quote.slice(0, 120)}…` : quote)}`,
-      );
+    const { quote, instruction } = finding.evidence ?? {};
+    if (quote && quote !== instruction) provenance.push("quote: " + citation(quote));
+    if (instruction) provenance.push("prior user quote: " + citation(instruction));
     return `${finding.name} ${finding.severity}: ${finding.message}\n[${provenance.join("; ")}]`;
   }
   /** Sends one finding; false once its Review is no longer current. */
   private async send(finding: OnlookerFinding, review: Review, through: number): Promise<boolean> {
-    this.delivered.set(normalized(finding.message), severityRank[finding.severity]);
     const running = this.observed.isStreaming;
     finding.name = this.config.name;
     const content = this.findingText(finding, through);
@@ -1275,6 +1368,7 @@ export class OnlookerObserver {
         : { deliverAs: "steer" },
     );
     if (!this.current(review)) return false;
+    if (!running) this.delivered.remember(finding);
     this.requestCorrection(finding);
     return true;
   }
@@ -1305,6 +1399,8 @@ export class OnlookerObserver {
         },
         { triggerTurn: false },
       );
+      if (!this.current(review)) continue;
+      this.delivered.remember(finding);
       this.requestCorrection(finding);
     }
   }
@@ -1351,6 +1447,8 @@ export class OnlookerObserver {
   }
   /** New external request only; never call for a corrective continuation. */
   beforeTask(): void {
+    this.minor.clear();
+    this.settledThrough = 0;
     this.corrections = 0;
     this.unsafeEnding = false;
     this.pendingCorrection = false;
@@ -1410,8 +1508,10 @@ export class OnlookerObserver {
   /** Root extension's awaited native agent_settled hook. */
   async settled(aborted: boolean): Promise<void> {
     if (aborted) this.unsafeEnding = true;
+    this.settledThrough = this.completed;
     this.markDue();
     await this.preservePendingFindings();
+    if (this.reviewed >= this.settledThrough) await this.flushMinor();
     this.scheduleCorrection();
     if (this.mode !== "headless-root") return;
     await this.drain();
@@ -1421,6 +1521,8 @@ export class OnlookerObserver {
   reset(): void {
     retractFindings(this.observed, new Set(this.pendingFindings.keys()));
     this.pendingFindings.clear();
+    this.minor.clear();
+    this.settledThrough = 0;
     this.epoch++;
     this.active?.cancellation.abort(new Error("Onlooker review invalidated"));
     this.active = undefined;
@@ -1478,6 +1580,8 @@ export class OnlookerObserver {
     this.reset();
     this.unsubscribe();
     this.unsubscribeSession();
+    if (this.observed.agent.convertToLlm === this.captureConvert)
+      this.observed.agent.convertToLlm = this.originalConvert;
     if (this.observed.agent.streamFunction === this.captureStream)
       this.observed.agent.streamFunction = this.originalStream;
     this.disposing = Promise.allSettled(this.cleanups).then(() => undefined);

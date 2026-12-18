@@ -14,9 +14,14 @@ export type EvidenceBlock =
   /** Reasoning the provider withheld; the observed model saw only an opaque payload. */
   | { type: "thinking"; redacted: true }
   | { type: "image"; attachment: number }
-  | { type: "toolCall"; ref: string; name: string; arguments: ToolCall["arguments"] };
+  | {
+      type: "toolCall";
+      ref: string;
+      name: string;
+      arguments: ToolCall["arguments"];
+    };
 export type EvidenceMessage =
-  | { role: "user"; content: string | EvidenceBlock[] }
+  | { role: "user"; origin?: string; content: string | EvidenceBlock[] }
   | {
       role: "assistant";
       content: EvidenceBlock[];
@@ -64,11 +69,14 @@ export function evidenceRefs(messages: readonly EvidenceMessage[]): string[] {
 
 /** The text fields of projected evidence that a finding may quote. */
 export function evidenceText(messages: readonly EvidenceMessage[]): string {
-  return messages
-    .flatMap((message) =>
-      typeof message.content === "string" ? [message.content] : message.content.flatMap(blockText),
-    )
-    .join("\n");
+  return messages.flatMap(evidenceFields).join("\n");
+}
+
+/** Preserve field boundaries so a citation cannot join unrelated observations. */
+export function evidenceFields(message: EvidenceMessage): string[] {
+  return typeof message.content === "string"
+    ? [message.content]
+    : message.content.flatMap(blockText);
 }
 
 function blockText(block: EvidenceBlock): string[] {
@@ -87,6 +95,7 @@ function blockText(block: EvidenceBlock): string[] {
 export function messageOrigins(
   messages: readonly Message[],
   sources: AgentSession["messages"],
+  customOrigin?: (type: string) => string,
 ): string[] {
   // Sources that reach the model as user messages, in order, grouped by timestamp.
   const byTime = Map.groupBy(
@@ -108,13 +117,21 @@ export function messageOrigins(
       ?.find(({ source, content }) => !used.has(source) && matches(content));
     if (!match) return;
     used.add(match.source);
-    origins[index] = match.source.role;
+    origins[index] =
+      match.source.role === "custom" && customOrigin
+        ? customOrigin(match.source.customType)
+        : match.source.role;
   };
   // Exact conversions first; then, within a timestamp, the k-th unmatched message pairs with the
   // k-th unused source (a message a context hook rewrote, such as with images removed).
   for (const [index, message] of messages.entries())
     claim(index, (content) => isDeepStrictEqual(content, message.content));
-  for (const index of messages.keys()) claim(index, () => true);
+  for (const index of messages.keys()) {
+    if (origins[index]) continue;
+    claim(index, () => true);
+    // A timestamp alone cannot authenticate rewritten text as a user instruction.
+    if (customOrigin && origins[index] === "user") origins[index] = "unknown";
+  }
   return origins.map((origin) => origin ?? "unknown");
 }
 
@@ -180,7 +197,7 @@ export function shortenEvidence(
     const next: EvidenceMessage =
       message.role === "user"
         ? {
-            role: "user",
+            ...message,
             content: Array.isArray(message.content)
               ? message.content.map(block)
               : cut(message.content),
@@ -236,6 +253,8 @@ export interface ToolResultCap {
 
 /** Options for projecting evidence; every option is opt-in. */
 export interface ProjectionOptions {
+  /** When supplied, distinguish converted context from direct user input. */
+  userOrigins?: readonly string[] | undefined;
   /** Cap each tool result's text, so oversized results keep a head, a tail, and a marker. */
   toolResultCap?: ToolResultCap | undefined;
 }
@@ -274,6 +293,11 @@ export function capText(text: string, cap: ToolResultCap): string {
   return capped.length >= text.length ? text : capped;
 }
 
+function projectOrigin(origins: readonly string[] | undefined, index: number) {
+  if (!origins || origins[index] === "user") return {};
+  return { origin: origins[index] ?? "unknown" };
+}
+
 /**
  * Project observed messages in order; attachment indexes restart at 1 for each projection.
  * Without `options.toolResultCap`, text is never shortened.
@@ -294,12 +318,13 @@ export function projectEvidence(
       }
       return [];
     });
-  const projected = messages.flatMap((message): EvidenceMessage[] => {
+  const projected = messages.flatMap((message, index): EvidenceMessage[] => {
     switch (message.role) {
       case "user":
         return [
           {
             role: "user",
+            ...projectOrigin(options.userOrigins, index),
             content: Array.isArray(message.content) ? media(message.content) : message.content,
           },
         ];
