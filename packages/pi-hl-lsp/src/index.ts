@@ -218,7 +218,9 @@ function batchResult(checks: Check[]) {
   return {
     content: [{ type: "text" as const, text: body.content }],
     details: {
-      outcome: served === checks.length ? "completed" : "partial",
+      outcome: checks.every(({ details }) => details.outcome === "completed")
+        ? "completed"
+        : "partial",
       files: checks.map(({ path, details }) => ({
         path,
         outcome: details.outcome,

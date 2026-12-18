@@ -1,10 +1,15 @@
 import { truncateHead } from "@earendil-works/pi-coding-agent";
 
 const marker = "... [truncated]";
-const identifierCharacter = /[A-Za-z0-9_$]/u;
+const identifierCharacter = /[\p{ID_Continue}$\u200c\u200d]/u;
 
-export function isIdentifierCharacter(character: string | undefined): boolean {
-  return character !== undefined && identifierCharacter.test(character);
+export function wholeIdentifier(line: string, start: number, length: number): boolean {
+  const before = line.slice(Math.max(0, start - 2), start);
+  const after = line.slice(start + length, start + length + 2);
+  return (
+    !identifierCharacter.test(Array.from(before).at(-1) ?? "") &&
+    !identifierCharacter.test(Array.from(after)[0] ?? "")
+  );
 }
 
 // truncateHead returns empty content when its first line exceeds maxBytes, so cap each line first.

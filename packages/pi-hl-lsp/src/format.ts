@@ -5,7 +5,7 @@ import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
 
 import type { Observation } from "./diagnostics.js";
-import { bounded, isIdentifierCharacter } from "./text.js";
+import { bounded, wholeIdentifier } from "./text.js";
 
 type Formatted = { text: string; truncated: boolean };
 export type LineReader = (file: string) => Promise<string[] | undefined>;
@@ -17,6 +17,8 @@ const sourceLimits = { maxBytes: 200, maxLines: 1 };
 const locationLimit = 50;
 const newErrorLimit = 10;
 const symbolLimit = 200;
+// The display cap is not a search budget. Bound traversal independently of reference requests.
+const callerScanLimit = 2000;
 const maxSymbolDepth = 8;
 
 const symbolKindNames = [
@@ -183,39 +185,54 @@ export function formatCalls(
 }
 
 // Use the selection (the name), not the start of the entire declaration, for references.
-export function touchedSymbols(
-  response: unknown,
-  lines: number[],
-  context: number[],
-): Static<typeof position>[] {
-  if (response === null) return [];
+export function touchedSymbols(response: unknown, lines: number[], context: number[]) {
+  if (response === null) return { positions: [], limited: false };
+  let limited = false;
   if (!Value.Check(Type.Array(Type.Unknown()), response)) throw unexpected("symbols");
-  let remaining = symbolLimit;
+  let remaining = callerScanLimit;
   const changed = lines.toSorted((a, b) => a - b);
   const surrounding = context.toSorted((a, b) => a - b);
   const edited: Static<typeof position>[] = [];
   const fallback: Static<typeof position>[] = [];
   function visit(nodes: unknown[], depth: number) {
-    remaining -= nodes.length;
-    if (remaining < 0 || depth >= maxSymbolDepth) throw new Error("symbol limit exceeded");
+    let hasMembers = false;
     for (const item of nodes) {
-      const symbol = Value.Check(symbolInformation, item)
-        ? {
-            range: item.location.range,
-            selectionRange: item.location.range,
-            children: undefined,
-          }
-        : checked(documentSymbol, item, "symbols");
-      const span = symbol.range;
-      // A body edit changes the declaration even if its name line is unchanged.
-      if (overlaps(changed, span)) edited.push(symbol.selectionRange.start);
-      else if (overlaps(surrounding, span)) fallback.push(symbol.selectionRange.start);
-      else continue;
-      if (symbol.children?.length) visit(symbol.children, depth + 1);
+      if (remaining === 0 || depth >= maxSymbolDepth) {
+        limited = true;
+        break;
+      }
+      remaining--;
+      const kind = visitSymbol(item, depth);
+      if (kind === "property" || kind === "method" || kind === "field") hasMembers = true;
     }
+    return hasMembers;
+  }
+  function visitSymbol(item: unknown, depth: number): string {
+    const symbol = Value.Check(symbolInformation, item)
+      ? {
+          kind: item.kind,
+          range: item.location.range,
+          selectionRange: item.location.range,
+          children: undefined,
+        }
+      : checked(documentSymbol, item, "symbols");
+    const span = symbol.range;
+    // A body edit changes the declaration even if its name line is unchanged.
+    const touched = overlaps(changed, span);
+    const kind = symbolKindName(symbol.kind);
+    if (!touched && !overlaps(surrounding, span)) return kind;
+    const positions = touched ? edited : fallback;
+    const start = positions.length;
+    const hasMembers = symbol.children && visit(symbol.children, depth + 1);
+    // Arrow functions and object literals can both appear as constants.
+    const first =
+      touched && !hasMembers && ["function", "method", "constant", "variable"].includes(kind);
+    if (first) positions.splice(start, 0, symbol.selectionRange.start);
+    else positions.push(symbol.selectionRange.start);
+    return kind;
   }
   visit(response, 0);
-  return edited.concat(fallback);
+  return { positions: edited.concat(fallback), limited };
 }
 
 function overlaps(lines: number[], span: Static<typeof range>) {
@@ -552,11 +569,7 @@ function namedPlace(
 function wholeName(line: string | undefined, name: string, from: number): number {
   if (line === undefined || name.length === 0) return -1;
   for (let index = line.indexOf(name, from); index !== -1; index = line.indexOf(name, index + 1))
-    if (
-      !isIdentifierCharacter(line[index - 1]) &&
-      !isIdentifierCharacter(line[index + name.length])
-    )
-      return index;
+    if (wholeIdentifier(line, index, name.length)) return index;
   return -1;
 }
 

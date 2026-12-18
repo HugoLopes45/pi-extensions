@@ -251,7 +251,7 @@ function callerFindings(uri: string) {
 }
 connection.onRequest("textDocument/documentSymbol", () =>
   mode === "caller-large" || mode === "caller-context" || mode === "caller-body"
-    ? Array.from({ length: mode === "caller-large" ? 201 : 13 }, (_, line) => ({
+    ? Array.from({ length: mode === "caller-large" ? 2001 : 13 }, (_, line) => ({
         name: "x",
         kind: 14,
         range:

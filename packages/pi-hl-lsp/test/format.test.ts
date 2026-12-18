@@ -8,6 +8,7 @@ import {
   formatLocations,
   formatSymbols,
   formatWorkspaceSymbols,
+  touchedSymbols,
   type LineReader,
 } from "../src/format.js";
 
@@ -26,6 +27,84 @@ function range(line: number, character: number) {
     end: { line, character: character + 1 },
   };
 }
+
+function declarations(count: number) {
+  return Array.from({ length: count }, (_, line) => ({
+    name: "x" + line,
+    kind: 14,
+    range: range(line, 6),
+    selectionRange: range(line, 6),
+  }));
+}
+
+it("finds a late declaration in either response order and prefers it to its enclosing namespace", () => {
+  const nodes = declarations(201);
+  const target = { line: 200, character: 6 };
+  for (const children of [nodes, nodes.toReversed()]) {
+    const parent = {
+      name: "ns",
+      kind: 3,
+      selectionRange: range(0, 0),
+      range: { start: range(0, 0).start, end: range(200, 20).end },
+      children,
+    };
+    expect(touchedSymbols(children, [200], [])).toEqual({
+      positions: [target],
+      limited: false,
+    });
+    expect(touchedSymbols([parent], [200], [])).toEqual({
+      positions: [target, parent.selectionRange.start],
+      limited: false,
+    });
+  }
+});
+
+it.each([12, 6, 14, 13])(
+  "keeps a changed declaration (kind %i) within ten requests despite ten edited locals",
+  (kind) => {
+    const compute = {
+      name: "compute",
+      kind,
+      selectionRange: range(0, 16),
+      range: { start: range(0, 0).start, end: range(12, 0).end },
+      children: declarations(11).slice(1),
+    };
+    const result = touchedSymbols([compute], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], []);
+    expect(result.positions.slice(0, 10)).toContainEqual({
+      line: 0,
+      character: 16,
+    });
+  },
+);
+
+it.each([7, 6])("keeps the tenth changed object member (kind %i) ahead of the object", (kind) => {
+  const config = {
+    name: "config",
+    kind: 14,
+    selectionRange: range(0, 6),
+    range: { start: range(0, 0).start, end: range(11, 0).end },
+    children: declarations(11)
+      .slice(1)
+      .map((child) => ({ ...child, kind })),
+  };
+  const result = touchedSymbols([config], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], []);
+  expect(result.positions.slice(0, 10)).toContainEqual({
+    line: 10,
+    character: 6,
+  });
+});
+
+it("warns when traversal ends before the edited declaration", () => {
+  const nodes = declarations(2001);
+  expect(touchedSymbols(nodes, [2000], [])).toEqual({
+    positions: [],
+    limited: true,
+  });
+  expect(touchedSymbols(nodes.slice(0, 2000), [1999], [])).toEqual({
+    positions: [{ line: 1999, character: 6 }],
+    limited: false,
+  });
+});
 
 function location(uri: string, line: number, character: number) {
   return { uri, range: range(line, character) };
