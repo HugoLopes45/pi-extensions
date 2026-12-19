@@ -94,6 +94,62 @@ async function start() {
   return { session, call, faux, outputs: recorder.outputs };
 }
 
+it.each(["block", "fail", "cancel"])("rests after %s until explicit start", async (action) => {
+  const agent = await start();
+  const { call, session } = agent;
+  await call({ action: "init", tasks: ["One", "Two"] });
+  const point = session.sessionManager.getLeafId();
+  if (!point) throw new Error("Missing branch point");
+  await call({
+    action,
+    id: 1,
+    ...(action === "cancel" ? {} : { reason: "Wait" }),
+  });
+  await session.reload();
+  expect(await call({ action: "add", tasks: ["Three"] })).toBe("3 pending: Three");
+  const idle = session.sessionManager.getLeafId();
+  if (!idle) throw new Error("Missing branch point");
+  expect(await call({ action: "done", id: 2 })).toContain("start");
+  await session.reload();
+  expect(await call({ action: "list" })).toContain("2 pending: Two");
+  const requests = await work(agent, [writes(12)]);
+  expect(requests.at(-1)?.join("")).not.toContain("Actionable tasks still open");
+  expect(await call({ action: "start", id: 2 })).toContain("2 active");
+  expect(await call({ action: "done", id: 2 })).toContain("3 active");
+  await session.navigateTree(point);
+  expect(await call({ action: "list" })).toContain("1 active");
+  await session.navigateTree(idle);
+  expect(await call({ action: "list" })).not.toContain(" active:");
+  expect(await call({ action: "init", tasks: ["New"] })).toBe("1 active: New");
+});
+
+it("persists rest even if cancellation leaves no open tasks", async () => {
+  const { call, session } = await start();
+  await call({ action: "init", tasks: ["One"] });
+  await call({ action: "cancel", id: 1 });
+  await session.reload();
+  expect(await call({ action: "add", tasks: ["Two"] })).toBe("2 pending: Two");
+});
+
+it("requires explicit start inside an atomic update", async () => {
+  const { call, session } = await start();
+  await call({ action: "init", tasks: ["One", "Two", "Three"] });
+  const block = { action: "block", id: 1, reason: "Wait" };
+  expect(
+    await call({
+      action: "update",
+      updates: [block, { action: "done", id: 2 }],
+    }),
+  ).toContain("start");
+  expect(await call({ action: "list" })).toContain("1 active");
+  await call({
+    action: "update",
+    updates: [block, { action: "start", id: 2 }],
+  });
+  await session.reload();
+  expect(await call({ action: "list" })).toContain("2 active");
+});
+
 it("returns only the completed task and its newly active successor", async () => {
   const { call } = await start();
   await call({ action: "add", tasks: ["Read docs", "Run tests", "Report"] });
@@ -185,6 +241,47 @@ async function compactWithStalePlan({ session, faux }: Awaited<ReturnType<typeof
     .find((entry) => entry.type === "custom_message" && entry.customType === "hl-todo");
   return note?.type === "custom_message" ? note.content : undefined;
 }
+
+it("keeps a stopped automatic successor idle through reload, menu and compaction", async () => {
+  const agent = await start();
+  const { call, session } = agent;
+  await call({ action: "init", tasks: ["One", "Two", "Three"] });
+  await call({
+    action: "update",
+    updates: [
+      { action: "done", id: 1 },
+      { action: "cancel", id: 2 },
+    ],
+  });
+  await session.reload();
+  const select = vi
+    .fn<ExtensionContext["ui"]["select"]>()
+    .mockResolvedValueOnce("3 pending: Three");
+  await session.bindExtensions({
+    uiContext: { ...session.extensionRunner.getUIContext(), select },
+  });
+  await session.prompt("/todo");
+  expect(select.mock.calls[1]?.[1]).toContain("Start");
+  expect(select.mock.calls[1]?.[1]).not.toContain("Mark done");
+  await session.prompt("/todo done 3");
+  expect(await call({ action: "list" })).toBe("3 pending: Three");
+  const note = await compactWithStalePlan(agent);
+  expect(note).toContain("No active task");
+  expect(note).not.toContain("starts automatically");
+});
+
+it.each([true, false])("preserves the legacy active requirement (active: %s)", async (active) => {
+  const { session, call } = await start();
+  await call({ action: "init", tasks: ["One", "Two"] });
+  session.sessionManager.appendCustomEntry("hl-todo", [
+    { id: 1, title: "One", status: "blocked", reason: "Wait" },
+    ...(active ? [{ id: 2, title: "Two", status: "active" }] : []),
+  ]);
+  await session.reload();
+  expect(await call({ action: "list" })).toContain(
+    active ? "2 active: Two" : "Invalid todo journal",
+  );
+});
 
 it("corrects a stale summary after an explicit clear and reload", async () => {
   const runtime = await start();
@@ -316,8 +413,9 @@ it("keeps a failed task distinct across reload and clears its reason on retry", 
   });
   await agent.session.reload();
   expect(await agent.call({ action: "list" })).toBe(
-    "2 active: Review\n1 failed: Build (Tests failed)",
+    "1 failed: Build (Tests failed)\n2 pending: Review",
   );
+  await agent.call({ action: "start", id: 2 });
   await agent.call({ action: "done", id: 2 });
   await work(agent, [writes(12)]);
   expect(
@@ -405,6 +503,7 @@ it("shows issues alongside the active ID on a narrow screen, then an issue summa
   });
   await call({ action: "fail", id: 1, reason: "Mismatch" });
   await call({ action: "block", id: 2, reason: "Waiting" });
+  await call({ action: "start", id: 3 });
   expect(render(40)[0]).toContain("✗1 · !1 · ● #3");
   expectLinesFitWidth(render(40), 40);
   await call({ action: "done", id: 3 });
@@ -428,6 +527,7 @@ it("shows closed tasks by phase on demand without reopening them", async () => {
   await call({ action: "add", phase: "A", tasks: ["Test"] });
   await call({ action: "done", id: 1 });
   await call({ action: "cancel", id: 3 });
+  await call({ action: "start", id: 2 });
   const select = vi
     .fn<ExtensionContext["ui"]["select"]>()
     .mockImplementation(async (_, items) => items[0]);
@@ -774,9 +874,10 @@ it("advances in the current phase and skips blocked work", async () => {
   await call({ action: "add", phase: "Other", tasks: ["Later"] });
   await call({ action: "add", phase: "Build", tasks: ["Bundle", "Verify"] });
   await call({ action: "start", id: 2 });
-  expect(await call({ action: "block", id: 2, reason: "Waiting" })).toContain(
-    "3 active: [Build] Verify",
+  expect(await call({ action: "block", id: 2, reason: "Waiting" })).toBe(
+    "2 blocked: [Build] Bundle (Waiting)",
   );
+  expect(await call({ action: "start", id: 3 })).toContain("3 active: [Build] Verify");
   expect(await call({ action: "done", id: 3 })).toContain("1 active: [Other] Later");
 });
 
@@ -803,9 +904,9 @@ it("renames and cancels work without counting it as done", async () => {
   const { session, call } = await start();
   await call({ action: "add", tasks: ["Wrong", "Keep"] });
   expect(await call({ action: "rename", id: 1, title: "Retest" })).toBe("1 active: Retest");
-  expect(await call({ action: "cancel", id: 1 })).toBe("1 cancelled: Retest\n2 active: Keep");
+  expect(await call({ action: "cancel", id: 1 })).toBe("1 cancelled: Retest");
   await session.reload();
-  expect(await call({ action: "list" })).toBe("2 active: Keep");
+  expect(await call({ action: "list" })).toBe("2 pending: Keep");
   expect(await call({ action: "list", history: true })).toContain("1 cancelled: Retest");
 });
 
@@ -898,7 +999,8 @@ it("offers only open tasks and skips the menu when all are closed", async () => 
     uiContext: { ...session.extensionRunner.getUIContext(), select, notify },
   });
   await session.prompt("/todo");
-  expect(select.mock.calls[0]?.[1]).toEqual(["3 active: C"]);
+  expect(select.mock.calls[0]?.[1]).toEqual(["3 pending: C"]);
+  await call({ action: "start", id: 3 });
   await call({ action: "done", id: 3 });
   await session.prompt("/todo");
   expect(select).toHaveBeenCalledTimes(1);
@@ -1034,6 +1136,7 @@ it("commits one final state per affected id for mixed updates", async () => {
     updates: [
       { action: "done", id: 1 },
       { action: "block", id: 2, reason: "Waiting" },
+      { action: "start", id: 3 },
       { action: "rename", id: 4, title: "Review" },
     ],
   });
@@ -1212,6 +1315,7 @@ it("reports unfinished work once after a shell-only run without another model ca
   const agent = await start();
   await agent.call({ action: "add", tasks: ["Review", "Build", "Test"] });
   await agent.call({ action: "block", id: 1, reason: "Waiting" });
+  await agent.call({ action: "start", id: 2 });
   const { session } = agent;
   const notify = vi.fn<ExtensionContext["ui"]["notify"]>();
   await session.bindExtensions({
@@ -1229,8 +1333,8 @@ it("reports unfinished work once after a shell-only run without another model ca
   await agent.call({
     action: "update",
     updates: [
-      { action: "fail", id: 2, reason: "Mismatch" },
       { action: "done", id: 3 },
+      { action: "fail", id: 2, reason: "Mismatch" },
     ],
   });
   expect(notify).toHaveBeenCalledExactlyOnceWith(
@@ -1412,6 +1516,7 @@ it("labels the reminder count as actionable when another task is blocked", async
   const agent = await start();
   await agent.call({ action: "add", tasks: ["Review", "Build"] });
   await agent.call({ action: "block", id: 1, reason: "Waiting" });
+  await agent.call({ action: "start", id: 2 });
   const requests = await work(agent, [writes(12)]);
   expect(requests.at(-1)?.join("")).toContain("Actionable tasks still open: 1");
 });
@@ -1446,7 +1551,7 @@ it("keeps the preview and grouped advances in sync across phases and blockers", 
     ],
   });
   expect(await call({ action: "list" })).toBe(
-    "2 active: [Release] Notify\n4 blocked: [Build] Lint (Waiting)",
+    "2 pending: [Release] Notify\n4 blocked: [Build] Lint (Waiting)",
   );
 });
 

@@ -2,7 +2,7 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { joinInline, widgetLines, statusMark, type StatusKind } from "pi-hl-utils/ui";
 
-import { openTasks, type Task } from "./todo-session.js";
+import { openTasks, type Plan, type Task } from "./todo-session.js";
 
 const marks: Record<Task["status"], StatusKind> = {
   pending: "idle",
@@ -55,13 +55,14 @@ export function page(tasks: Task[], offset = 0, history = false) {
   return { text: text || "No tasks.", data: { tasks: tasks.slice(offset) } };
 }
 
-export function recoveryNote(tasks: ReadonlyMap<number, Task>) {
+export function recoveryNote(tasks: Plan) {
   const open = openTasks(tasks);
   const [active, next] = open;
   let text =
     "Todo at compaction overrides task status in the summary. Later updates take precedence.\n";
   text +=
     open.slice(0, 2).map(line).join("\n") || "No open tasks. Task status is not proof of delivery.";
+  if (tasks.resting) text += "\nNo active task. Pending tasks require explicit start.";
   if (active?.status === "active" && next?.status === "pending") {
     text += `\nExample after verification: todo {"action":"done","id":${active.id}}. The next task starts automatically.`;
   }
