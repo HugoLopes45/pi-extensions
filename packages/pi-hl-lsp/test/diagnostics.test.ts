@@ -78,6 +78,19 @@ it("bounds output and discloses omissions", () => {
   expect(JSON.stringify(result).length).toBeLessThan(16000);
 });
 
+it("distinguishes hidden suffixes but deduplicates identical long errors", () => {
+  const report = (suffix: string) =>
+    pullResult({
+      kind: "full",
+      items: [{ ...finding, message: "x".repeat(510) + suffix }],
+    });
+  const first = report("first");
+  const second = report("second");
+  expect(first.diagnostics[0]?.message).toEqual(second.diagnostics[0]?.message);
+  expect(unionObservation(first, second).reportedErrors).toBe(2);
+  expect(unionObservation(first, report("first")).reportedErrors).toBe(1);
+});
+
 it("counts each error once when pull and push report it", () => {
   const other = { ...finding, message: "Other error" };
   const warnings = Array.from({ length: 20 }, () => ({

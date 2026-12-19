@@ -1602,6 +1602,7 @@ it("does not count files published as empty without a version as clean", async (
   await writeFile(join(state.cwd, "b.ts"), "const b = 1;\n");
   expect(await tool(state, "hl_lsp_diagnostics", { paths: ["a.ts", "b.ts"] })).toMatchObject({
     isError: false,
+    details: { outcome: "partial" },
     content: [
       {
         type: "text",
@@ -2012,11 +2013,13 @@ it("checks an available pull caller even if a later reference is missing", async
 
 it("reports incomplete coverage for oversized symbol responses", async () => {
   const state = await session(true, "caller-large", { native: true });
+  await writeFile(join(state.cwd, "caller.ts"), "value();\n");
   const result = await tool(state, "write", {
     path: "index.ts",
     content: "export {};\n",
   });
   expect(editOutput(result)).toContain("symbol limit");
+  expect(editOutput(result)).toContain("1 new error in caller.ts");
 });
 
 it("checks multiple pull callers within one deadline before and after the edit", async () => {
