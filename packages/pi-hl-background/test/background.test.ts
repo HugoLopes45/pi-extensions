@@ -1,6 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, statSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  statSync,
+  readdirSync,
+  renameSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -15,6 +24,7 @@ import {
   createAgentSession,
   initTheme,
   DefaultResourceLoader,
+  type ExtensionFactory,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -22,13 +32,14 @@ import {
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { errorCode } from "pi-hl-utils/errors";
 import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
-import { it, expect, onTestFinished } from "vitest";
+import { it, expect, onTestFinished, vi } from "vitest";
 
 async function start(
   afterSeconds = 30,
   manager = SessionManager.inMemory(import.meta.dirname),
   maxJobs = 16,
   onWidget?: () => void,
+  extra: ExtensionFactory[] = [],
 ) {
   const cwd = import.meta.dirname;
   const faux = fauxProvider({
@@ -61,6 +72,7 @@ async function start(
           if (event.toolName === "bash") bashResults.push(event.structuredContent);
         });
       },
+      ...extra,
     ],
     noSkills: true,
     noPromptTemplates: true,
@@ -95,10 +107,13 @@ async function start(
   const ui = session.extensionRunner.getUIContext();
   const notices: string[] = [];
   const choices: string[] = [];
+  const editor = { text: "" };
+  const { tui } = createMenuTui();
   let render: (width: number) => string[] = () => [];
   await session.bindExtensions({
     uiContext: {
       ...ui,
+      getEditorText: () => editor.text,
       notify(text) {
         notices.push(text);
       },
@@ -114,7 +129,7 @@ async function start(
           return;
         }
         onWidget?.();
-        const component = content(createMenuTui().tui, ui.theme);
+        const component = content(tui, ui.theme);
         render = (width) => component.render(width).map(stripTerminalSequences);
       },
     },
@@ -135,13 +150,15 @@ async function start(
     faux,
     notices,
     choices,
+    editor,
     bashResults,
     close,
+    tui,
     widget: (width: number) => render(width),
   };
 }
 
-async function interrupt(behavior: "steer" | "followUp") {
+async function interrupt(behavior: "steer" | "followUp", options = {}) {
   const { session, faux, bashResults } = await start();
   const ready = Promise.withResolvers<void>();
   session.subscribe((event) => {
@@ -155,6 +172,7 @@ async function interrupt(behavior: "steer" | "followUp") {
     fauxAssistantMessage(
       fauxToolCall("bash", {
         command: "echo working; sleep 1; echo finished",
+        ...options,
       }),
     ),
     fauxAssistantMessage("ok"),
@@ -166,7 +184,7 @@ async function interrupt(behavior: "steer" | "followUp") {
   await run;
   const result = session.messages.find((m) => m.role === "toolResult");
   if (result?.role !== "toolResult") throw new Error("Missing tool result");
-  return { result, bashResults };
+  return { result, bashResults, session, faux };
 }
 it("keeps foreground Bash synchronous for a follow-up", async () => {
   const { result } = await interrupt("followUp");
@@ -180,6 +198,80 @@ it("hands foreground Bash off immediately for a steer", async () => {
   });
   expect(JSON.stringify(result.content)).toContain("working");
   expect(JSON.stringify(result.content)).not.toContain("finished");
+});
+
+function standalone(script: string) {
+  // Vitest's own handles would mask an early exit when there is no handoff timer.
+  const output = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+        import fs, { mkdtempSync, writeFileSync } from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        import assert from "node:assert/strict";
+        import { tmpdir } from "node:os";
+        import { join } from "node:path";
+        import { foreground } from "./src/job.ts";
+        const dir = mkdtempSync(join(tmpdir(), "pi-foreground-"));
+        writeFileSync(join(dir, "output"), "");
+        const run = async () => foreground(dir, {}, new Promise(() => {}));
+        ${script}
+      `,
+    ],
+    {
+      cwd: resolve(import.meta.dirname, ".."),
+      encoding: "utf8",
+      timeout: 5000,
+    },
+  );
+  return output.trim();
+}
+
+it("keeps a standalone Node caller alive only until foreground completion", () => {
+  const output = standalone(`
+    setTimeout(() => writeFileSync(join(dir, "result"), "0"), 300).unref();
+    console.log(await run());
+  `);
+  expect(output).toBe("0");
+});
+
+it("releases the directory watcher and file if the log disappears after open", () => {
+  const output = standalone(`
+    const open = fs.openSync;
+    let fd;
+    fs.openSync = (path, flags) => {
+      fd = open(path, flags);
+      fs.renameSync(path, join(dir, "moved"));
+      return fd;
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(run, { code: "ENOENT" });
+    assert.throws(() => fs.fstatSync(fd), { code: "EBADF" });
+    console.log("closed");
+  `);
+  expect(output).toBe("closed");
+});
+
+it("keeps the original Bash result past the threshold only for explicit false", async () => {
+  const { call, bashResults } = await start(0.05);
+  const command = "sleep 0.3; echo finished";
+  await call("bash", { command, background: false, timeout: 5 });
+  expect(bashResults).toMatchObject([{ exit_code: 0, output: "finished\n" }]);
+  await call("bash", { command, background: null });
+  expect(bashResults[1]).toMatchObject({
+    background: { id: 1, reason: "threshold" },
+  });
+});
+
+it("lets steering override explicit foreground but not a follow-up", async () => {
+  const queued = await interrupt("followUp", { background: false });
+  expect(queued.bashResults[0]).toMatchObject({ exit_code: 0 });
+  const steered = await interrupt("steer", { background: false });
+  expect(steered.bashResults[0]).toMatchObject({
+    background: { reason: "steer" },
+  });
 });
 
 it("returns fast failures without creating a job or another turn", async () => {
@@ -198,6 +290,24 @@ it("avoids a second notice for a result already inspected by the agent", async (
   await call("bash", { command: "sleep 0.6; echo result", background: true });
   await expect.poll(() => call("background", { id: 1 }), { interval: 20 }).toContain("exit 0");
   await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(0);
+});
+
+it("keeps a silent completion retractable between a running read and the next inspection", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const dir = dirs[0];
+  if (!dir) throw new Error("Missing saved job");
+  const { session, call } = await start(30, manager, 16, undefined, [
+    (pi) => {
+      pi.on("tool_result", (event) => {
+        if (event.toolName === "background" && !existsSync(resolve(dir, "result")))
+          publishResult(dir, "0");
+      });
+    },
+  ]);
+  expect(await call("background", { id: 1 })).toContain("running");
+  expect(await call("background", { id: 1 })).toContain("exit 0");
+  await delay(200);
   expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(0);
 });
 
@@ -351,6 +461,63 @@ function savedJobs(count: number) {
   return { manager, dirs };
 }
 
+it("recovers an immediate append without a manual refresh and delivers the result once", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const dir = dirs.at(0);
+  if (!dir) throw new Error("Missing job");
+  const path = resolve(dir, "output");
+  writeFileSync(path, "progress 30%");
+  const { widget, session, notices } = await start(30, manager);
+  expect(widget(80).join(" ")).toContain("30%");
+  appendFileSync(path, "\nprogress 75%");
+  await expect.poll(() => widget(80).join(" "), { timeout: 2000 }).toContain("75%");
+  publishResult(dir, "7");
+  await expect.poll(() => notices).toHaveLength(1);
+  await delay(350);
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+  expect(notices).toHaveLength(1);
+  expect(widget(80)).toEqual([]);
+});
+
+it("keeps a silent job and the newest job identifiable in a short terminal", async () => {
+  const { manager, dirs } = savedJobs(3);
+  dirs.forEach((dir, index) => {
+    const path = resolve(dir, "output");
+    writeFileSync(path, "progress " + (index + 1) * 10 + "%");
+    if (!index) utimesSync(path, new Date(), new Date(Date.now() - 601000));
+  });
+  const { widget, tui } = await start(30, manager);
+  expect(widget(100).join(" ")).toMatch(/#1.*silent 10m\+.*#3.*30%/);
+  vi.spyOn(tui.terminal, "rows", "get").mockReturnValue(16);
+  expect(widget(100)).toHaveLength(1);
+  expect(widget(100)[0]).toMatch(/#1.*10%.*silent 10m\+.*#3.*30%/);
+  expect(widget(28)[0]).toContain("#1");
+  expect(visibleWidth(widget(28)[0] ?? "")).toBeLessThanOrEqual(28);
+});
+
+it("estimates only explicit progress and never formats negative elapsed time", async () => {
+  const { manager, dirs } = savedJobs(2);
+  const labels = ["coverage", "progress"];
+  dirs.forEach((dir, index) => {
+    const path = resolve(dir, "output");
+    writeFileSync(path, labels[index] + " 81%");
+    utimesSync(path, new Date(), new Date(Date.now() - 2500));
+  });
+  const { widget } = await start(30, manager);
+  dirs.forEach((dir, index) =>
+    appendFileSync(resolve(dir, "output"), "\n" + labels[index] + " 92%"),
+  );
+  await expect.poll(() => widget(100)[2]).toContain("left");
+  expect(widget(100)[1]).toContain("92%");
+  expect(widget(100)[1]).not.toContain("left");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 5000);
+  try {
+    expect(widget(100).join(" ")).not.toMatch(/-\d+\.\ds/);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("keeps thirty completions out of chat and surfaces the failed job once", async () => {
   const { manager, dirs } = savedJobs(30);
   const { session, notices, call } = await start(30, manager);
@@ -378,10 +545,12 @@ it("keeps thirty completions out of chat and surfaces the failed job once", asyn
 
 it("keeps the agent signal when the user opens /bg before delivery", async () => {
   const { manager, dirs } = savedJobs(1);
-  const { session, notices } = await start(30, manager);
+  const { session, notices, widget } = await start(30, manager);
+  expect(widget(24).join(" ")).toContain("1 running");
   for (const dir of dirs) writeFileSync(resolve(dir, "result"), "0");
   await session.prompt("/bg");
   expect(notices.join(" ")).toContain("output-1");
+  expect(widget(24)).toEqual([]);
   await expect.poll(() => session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
   expect(notices).toHaveLength(1);
 });
@@ -444,6 +613,230 @@ it("reports bad status data without hiding healthy jobs", async () => {
   expect(notices.at(-1)).toContain("output-1");
   expect(await call("background", {})).toContain("#1 unavailable: Invalid background exit status");
   expect(await call("background", { id: 2 })).toContain("output-2");
+});
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function launch(seconds: number, code = 0) {
+  return fauxToolCall("bash", {
+    command: "sleep " + seconds + "; exit " + code,
+    background: true,
+    timeout: 5,
+  });
+}
+
+it.each([
+  { read: [], calls: 3, unread: [1, 2, 3] },
+  { read: [1, 3], calls: 4, unread: [2] },
+  { read: [1, 2, 3], calls: 3, unread: [] },
+])(
+  "delivers only unread completions once after inspecting $read",
+  async ({ read, calls, unread }) => {
+    const { session, faux, notices } = await start();
+    faux.setResponses([
+      fauxAssistantMessage([launch(0.35), launch(0.65, 9), launch(0.95)]),
+      async () => {
+        await delay(1200);
+        return fauxAssistantMessage(
+          read.length ? read.map((id) => fauxToolCall("background", { id })) : "Done",
+        );
+      },
+      ...Array.from({ length: 5 }, () => fauxAssistantMessage("Reviewed")),
+    ]);
+    await session.prompt("Run three jobs");
+    const messages = session.messages.filter((m) => m.role === "custom");
+    expect(messages).toHaveLength(unread.length ? 1 : 0);
+    for (const id of unread)
+      expect(messages[0]?.content).toContain("Background #" + id + ": exit " + (id === 2 ? 9 : 0));
+    for (const id of read)
+      expect(JSON.stringify(messages)).not.toContain("Background #" + id + ":");
+    expect(faux.state.callCount).toBe(calls);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("#2: exit 9");
+  },
+);
+
+it("keeps the result without waking again for the job handed off by a steer", async () => {
+  const { session, faux } = await interrupt("steer", { background: false });
+  const calls = faux.state.callCount;
+  await expect
+    .poll(() => session.messages.filter((m) => m.role === "custom"), {
+      timeout: 2500,
+    })
+    .toHaveLength(1);
+  expect(faux.state.callCount).toBe(calls);
+});
+
+it("prioritizes a correction between two completions without losing either result", async () => {
+  let nextRequest = "";
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { session, faux } = await start(30, undefined, 16, undefined, [
+    (pi) => {
+      pi.on("agent_before_settle", async (event) => {
+        if (
+          event.entries.some(
+            (e) => e.type === "custom_message" && String(e.content).includes("#1:"),
+          )
+        ) {
+          reached.resolve();
+          await resume.promise;
+        }
+      });
+    },
+  ]);
+  faux.setResponses([
+    fauxAssistantMessage([launch(0.35), launch(1.2, 9)]),
+    async () => {
+      await delay(500);
+      return fauxAssistantMessage("Ready");
+    },
+    (ctx) => {
+      nextRequest = JSON.stringify(ctx.messages);
+      return fauxAssistantMessage("Corrected");
+    },
+    fauxAssistantMessage("Unexpected"),
+  ]);
+  const run = session.prompt("Run two checks");
+  await reached.promise;
+  await session.prompt("Change course", { streamingBehavior: "steer" });
+  await delay(900);
+  resume.resolve();
+  await run;
+  await delay(200);
+  expect(nextRequest).toContain("Change course");
+  const messages = JSON.stringify(session.messages.filter((m) => m.role === "custom"));
+  expect(messages.match(/Background #1: exit 0/g)).toHaveLength(1);
+  expect(messages.match(/Background #2: exit 9/g)).toHaveLength(1);
+  expect(faux.state.callCount).toBe(3);
+});
+
+it("groups three spaced failures into one alert that names all jobs", async () => {
+  const { session, faux, notices } = await start();
+  faux.setResponses([
+    fauxAssistantMessage([launch(0.35, 9), launch(0.8, 9), launch(1.25, 9)]),
+    async () => {
+      await delay(1550);
+      return fauxAssistantMessage("Ready");
+    },
+    fauxAssistantMessage("Reviewed"),
+  ]);
+  await session.prompt("Run three checks");
+  expect(notices).toHaveLength(1);
+  for (const id of [1, 2, 3]) expect(notices[0]).toContain("#" + id);
+  expect(faux.state.callCount).toBe(3);
+});
+
+it("only continues a second time for a result absent from the first continuation", async () => {
+  let first = true;
+  const { session, faux, notices } = await start(30, undefined, 16, undefined, [
+    (pi) => {
+      pi.on("agent_before_settle", async () => {
+        if (!first) return;
+        first = false;
+        await delay(1000);
+      });
+    },
+  ]);
+  const contexts: string[] = [];
+  faux.setResponses([
+    fauxAssistantMessage([launch(0.35, 9), launch(1.2, 9)]),
+    async () => {
+      await delay(500);
+      return fauxAssistantMessage("Ready");
+    },
+    ...[1, 2].map(() => (ctx: { messages: unknown[] }) => {
+      contexts.push(JSON.stringify(ctx.messages));
+      return fauxAssistantMessage("Reviewed");
+    }),
+  ]);
+  await session.prompt("Run both checks");
+  expect(contexts).toHaveLength(2);
+  expect(contexts[0]).toContain("Background #1: exit 9");
+  expect(contexts[0]).not.toContain("Background #2: exit 9");
+  expect(contexts[1]?.match(/Background #2: exit 9/g)).toHaveLength(1);
+  expect(notices).toHaveLength(1);
+});
+
+it("keeps a late completion when the last settle handler is still running", async () => {
+  let first = true;
+  const { session, faux } = await start(30, undefined, 16, undefined, [
+    (pi) => {
+      pi.on("agent_before_settle", async () => {
+        if (!first) return;
+        first = false;
+        await delay(900);
+      });
+    },
+  ]);
+  faux.setResponses([
+    fauxAssistantMessage(launch(0.5)),
+    fauxAssistantMessage("Done"),
+    fauxAssistantMessage("Late result"),
+  ]);
+  await session.prompt("Check");
+  await expect.poll(() => faux.state.callCount, { timeout: 2000 }).toBe(3);
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+});
+
+it("preserves the error without waking after Escape during a later boundary handler", async () => {
+  let interrupted = false;
+  const { session, faux, notices } = await start(30, undefined, 16, undefined, [
+    (pi) => {
+      pi.on("agent_before_settle", (event, ctx) => {
+        if (
+          event.entries.some(
+            (e) => e.type === "custom_message" && e.customType === "pi-hl-background",
+          )
+        ) {
+          interrupted = true;
+          ctx.abort();
+        }
+      });
+    },
+  ]);
+  faux.setResponses([
+    fauxAssistantMessage(launch(0.35, 9)),
+    async () => {
+      await delay(600);
+      return fauxAssistantMessage("Done");
+    },
+    fauxAssistantMessage("Unexpected"),
+  ]);
+  await session.prompt("Check");
+  await delay(200);
+  expect(interrupted).toBe(true);
+  expect(faux.state.callCount).toBe(2);
+  expect(notices).toHaveLength(1);
+  expect(JSON.stringify(session.messages.filter((m) => m.role === "custom"))).toContain("exit 9");
+  await session.reload();
+  expect(faux.state.callCount).toBe(2);
+  expect(notices).toHaveLength(1);
+});
+
+it("does not wake another branch for an older job", async () => {
+  const { session, faux, call } = await start();
+  const root = session.sessionManager.appendCustomEntry("branch-root", {});
+  await call("bash", { command: "sleep 0.6; exit 9", background: true });
+  await session.navigateTree(root);
+  await expect
+    .poll(() => session.messages.filter((m) => m.role === "custom"), {
+      timeout: 2000,
+    })
+    .toHaveLength(1);
+  expect(faux.state.callCount).toBe(2);
+  expect(await call("background", { id: 1 })).toContain("exit 9");
+});
+
+it("preserves an unsent draft and reports a failure without requesting a turn", async () => {
+  const { session, call, faux, editor, notices } = await start();
+  await call("bash", { command: "sleep 0.6; exit 9", background: true });
+  editor.text = "Wait for my review";
+  await expect.poll(() => notices.length, { timeout: 2000 }).toBe(1);
+  expect(notices[0]).toContain("exit 9");
+  expect(JSON.stringify(session.messages.at(-1))).toContain("Background #1: exit 9");
+  expect(editor.text).toBe("Wait for my review");
+  expect(faux.state.callCount).toBe(2);
 });
 
 it("wakes idle Pi once with the actual result", async () => {
@@ -690,7 +1083,11 @@ it("reports jobs completed while Pi was closed on resume", async () => {
   expect(await next.call("background", { id: 1 })).toContain("offline");
 });
 
-it.each(["shortcut", "/bg now"])("moves a running command with %s", async (action) => {
+it.each([
+  ["shortcut", {}],
+  ["/bg now", {}],
+  ["/bg now", { background: false }],
+] as const)("moves a running command with %s and %j", async (action, options) => {
   const { session, call } = await start();
   const runner = session.extensionRunner;
   const keys = runner.getShortcuts({});
@@ -705,7 +1102,7 @@ it.each(["shortcut", "/bg now"])("moves a running command with %s", async (actio
     )
       ready.resolve();
   });
-  const result = call("bash", { command: "echo ready; sleep 2" });
+  const result = call("bash", { command: "echo ready; sleep 2", ...options });
   await ready.promise;
   if (action === "shortcut") await shortcut.handler(runner.createContext());
   else await session.prompt(action);

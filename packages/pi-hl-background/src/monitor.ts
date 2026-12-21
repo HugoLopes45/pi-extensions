@@ -1,6 +1,10 @@
 import { statSync } from "node:fs";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentBeforeSettleEvent,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { errorText } from "pi-hl-utils/errors";
 import { formatDuration, joinInline, statusMark, widgetLines } from "pi-hl-utils/ui";
@@ -12,10 +16,13 @@ const reported = key + "-reported";
 const staleAfter = 10_000;
 
 function latestPercent(output: string) {
-  let latest: number | undefined;
+  let latest: { value: number; explicit: boolean } | undefined;
   for (const match of output.matchAll(/(?<![\d.,])\d{1,3}(?:[.,]\d+)?[^\S\r\n]*%/g)) {
     const value = Number.parseFloat(match[0].replace(",", "."));
-    if (value <= 100) latest = value;
+    if (value <= 100) {
+      const prefix = output.slice(Math.max(0, match.index - 32), match.index);
+      latest = { value, explicit: /\bprogress[ \t:=]*$/i.test(prefix) };
+    }
   }
   return latest;
 }
@@ -32,10 +39,18 @@ function progress(dir: string, name?: string) {
     const next = statSync(path);
     if (log?.size === next.size && log.mtimeMs === next.mtimeMs && log.ino === next.ino) return;
     log = next;
-    record(latestPercent(tail(dir)), next.mtimeMs);
+    const reading = latestPercent(tail(dir));
+    if (reading) record(reading.value, reading.explicit, next.mtimeMs);
   }
-  function record(percent: number | undefined, time: number) {
-    if (percent === undefined || percent === previous) return;
+  function record(percent: number, explicit: boolean, time: number) {
+    if (!explicit) {
+      sample = undefined;
+      estimate = undefined;
+      if (percent !== previous) changed = time;
+      previous = percent;
+      return;
+    }
+    if (sample && percent === previous) return;
     if (!sample || percent < (previous ?? 0) || time - changed >= staleAfter) {
       sample = { time, percent };
       estimate = undefined;
@@ -48,21 +63,25 @@ function progress(dir: string, name?: string) {
     previous = percent;
     changed = time;
   }
+  function silent(now: number) {
+    return log && now - log.mtimeMs >= 600_000;
+  }
   return {
     refresh,
-    parts() {
-      const now = Date.now();
+    silent,
+    parts(now: number, compact: boolean) {
       const age = now - changed;
-      const silent = log && now - log.mtimeMs >= 600_000;
+      const percent = previous === undefined ? undefined : previous + "%";
+      const warning = silent(now) ? "silent 10m+" : undefined;
+      if (compact) return [percent, warning];
+      const timing =
+        previous !== undefined && age >= staleAfter ? "unchanged " + formatDuration(age) : estimate;
       return [
-        formatDuration(now - birthtimeMs),
-        previous === undefined ? undefined : previous + "%",
+        formatDuration(Math.max(0, now - birthtimeMs)),
+        percent,
+        warning,
         name,
-        silent
-          ? "silent 10m+"
-          : previous !== undefined && age >= staleAfter
-            ? "unchanged " + formatDuration(age)
-            : estimate,
+        warning ? undefined : timing,
       ];
     },
   };
@@ -79,6 +98,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   let ticker: NodeJS.Timeout | undefined;
   type Result = { id: number; result: string };
   const notices = new Map<string, Result & { wake: number | undefined }>();
+  let running = false;
   const resumed: Result[] = [];
   const failures: Result[] = [];
   const lost = new Map<number, string>();
@@ -94,7 +114,15 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     const count = batch.length > 1 ? batch.length + " jobs · " : "";
     const detail =
       issues.length || batch.length === 1 ? "#" + first.id + ": " + first.result : "all succeeded";
-    const more = issues.length > 1 ? " (+" + (issues.length - 1) + " more issues)" : "";
+    const more =
+      issues.length > 1
+        ? " (also " +
+          issues
+            .slice(1)
+            .map(({ id }) => "#" + id)
+            .join(", ") +
+          ")"
+        : "";
     ctx.ui.notify(
       "Background " + count + detail + more + ". Use /bg for details.",
       issues.length ? "warning" : "info",
@@ -122,6 +150,12 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     notices.delete(dir);
   }
 
+  function preview(now: number) {
+    const jobs = [...active];
+    const silent = jobs.find(([, job]) => job.display.silent(now));
+    if (!silent) return jobs.slice(-2);
+    return [silent, ...jobs.filter((job) => job !== silent).slice(-1)];
+  }
   function render() {
     if (!ctx.hasUI) return;
     clearInterval(ticker);
@@ -136,12 +170,25 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       return {
         render(width) {
           const counts = active.size + " running · /bg";
-          if (width < 30 || tui.terminal.rows < 18) return [truncateToWidth(counts, width)];
-          const rows = [...active]
-            .slice(-2)
-            .map(([id, job]) =>
-              joinInline(theme, [statusMark(theme, "active") + " #" + id, ...job.display.parts()]),
+          const now = Date.now();
+          const jobs = preview(now);
+          if (width < 30 || tui.terminal.rows < 18) {
+            const details = jobs.map(([id, job]) =>
+              joinInline(theme, ["#" + id, ...job.display.parts(now, true)]),
             );
+            return [
+              truncateToWidth(
+                joinInline(theme, [active.size + " running", ...details, "/bg"]),
+                width,
+              ),
+            ];
+          }
+          const rows = jobs.map(([id, job]) =>
+            joinInline(theme, [
+              statusMark(theme, "active") + " #" + id,
+              ...job.display.parts(now, false),
+            ]),
+          );
           const lines = widgetLines(theme, {
             title: "Background",
             counts,
@@ -153,27 +200,65 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       };
     });
   }
-  function flush() {
-    // File watchers can coalesce simultaneous completions. Reconcile once per batch, not on a timer loop.
+  function reconcile() {
+    // File watchers can coalesce completions. Recheck at delivery, never on a polling loop.
     for (const job of active.values()) job.check();
+    clearTimeout(timer);
     timer = undefined;
+    if (!running) summarize(failures.splice(0));
+  }
+  function message() {
     const batch = [...notices.values()];
-    summarize([...failures.splice(0), ...batch]);
-    if (!batch.length) return;
-    const triggerTurn = batch.some((item) => item.wake === revision) && !ctx.hasPendingMessages();
-    pi.sendMessage(
-      {
+    const content = batch.map(({ id, result }) => "Background #" + id + ": " + result).join("\n");
+    const wake =
+      batch.some((item) => item.wake === revision) &&
+      !ctx.hasPendingMessages() &&
+      !ctx.ui.getEditorText();
+    return {
+      entry: {
+        type: "custom_message" as const,
         customType: key,
-        content: batch.map(({ id, result }) => "Background #" + id + ": " + result).join("\n"),
+        content,
         display: false,
       },
-      { triggerTurn, deliverAs: "followUp" },
-    );
+      wake,
+    };
+  }
+  function flush() {
+    reconcile();
+    // A follow-up already queued in Pi cannot be withdrawn when the agent reads a job.
+    if (running || !notices.size) return;
+    const { entry, wake } = message();
+    pi.sendMessage(entry, { triggerTurn: wake, deliverAs: "followUp" });
     for (const dir of notices.keys()) seen(dir);
   }
-  function track(dir: string, id: number, restored = false, name?: string) {
+  function beforeSettle(event: AgentBeforeSettleEvent) {
+    if (event.outcome !== "completed") {
+      revision++;
+      return;
+    }
+    reconcile();
+    if (!notices.size) return;
+    const { entry, wake } = message();
+    // Without a next request, preserve the idle batch window for an immediate final read.
+    if (!wake && !event.continue && !event.context.pendingMessages.length) return;
+    // Commit the summary and its replay markers together, even if a later handler aborts.
+    const markers = Array.from(notices.keys(), (dir) => {
+      delivered.add(dir);
+      return { type: "custom" as const, customType: reported, data: dir };
+    });
+    notices.clear();
+    const requestedContinuation = !event.continue && wake && !event.context.pendingMessages.length;
+    const summary = requestedContinuation
+      ? { ...entry, details: { requestedContinuation } }
+      : entry;
+    return {
+      entries: [...event.entries, summary, ...markers],
+      continue: event.continue || requestedContinuation,
+    };
+  }
+  function track(dir: string, id: number, started: number | undefined, name?: string) {
     if (delivered.has(dir)) return;
-    const started = revision;
     function failed(error: unknown) {
       close(id);
       failures.push(failure(id, errorText(error)));
@@ -192,17 +277,14 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
           seen(dir);
           return;
         }
-        notices.set(dir, {
-          id,
-          result,
-          wake: restored ? undefined : started,
-        });
+        if (result !== "exit 0") failures.push({ id, result });
+        notices.set(dir, { id, result, wake: started });
         timer ??= setTimeout(flush, 100);
       } catch (error) {
         failed(error);
       }
     }
-    if (restored) {
+    if (started === undefined) {
       recoverWorker(dir);
       const result = status(dir);
       if (result !== "running") {
@@ -211,16 +293,25 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
         return;
       }
     }
+    const display = progress(dir, name);
+    const stopWatching = observe(dir, check, failed);
+    // An immediate append can precede native watcher readiness. Reconcile once, not on every frame.
+    const startup = setTimeout(check, 100);
+    startup.unref();
     active.set(id, {
       check,
-      display: progress(dir, name),
-      close: observe(dir, check, failed),
+      display,
+      close() {
+        clearTimeout(startup);
+        stopWatching();
+      },
     });
     render();
     check();
   }
   return {
     size: () => active.size,
+    refresh: (id: number) => active.get(id)?.check(),
     seen,
     track,
     problem: (id: number) => lost.get(id),
@@ -230,8 +321,20 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     finishRestore() {
       summarize(resumed.splice(0), true);
     },
-    newPrompt() {
+    revision: () => revision,
+    invalidate() {
       revision++;
+    },
+    start() {
+      running = true;
+    },
+    beforeSettle,
+    settled(aborted: boolean) {
+      running = false;
+      if (aborted) revision++;
+      summarize(failures.splice(0));
+      // A completion can arrive during a later extension's before-settle handler.
+      if (notices.size) timer ??= setTimeout(flush, 100);
     },
     dispose() {
       clearTimeout(timer);

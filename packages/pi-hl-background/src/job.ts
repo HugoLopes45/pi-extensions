@@ -124,18 +124,28 @@ export function owned(dir: string, session: string) {
 export function stop(dir: string) {
   if (status(dir) === "running") writeFileSync(join(dir, "stop"), "");
 }
-export function observe(dir: string, changed: () => void, failed: (error: Error) => void) {
+export function observe(
+  dir: string,
+  changed: () => void,
+  failed: (error: Error) => void,
+  persistent = false,
+) {
   // macOS may not report writes to an open log on its parent directory.
-  const events = watch(dir, { persistent: false }, (_event, file) => {
+  const events = watch(dir, { persistent }, (_event, file) => {
     if (!file || file === "result" || file === "lost") changed();
   });
   events.on("error", failed);
-  const output = watch(join(dir, "output"), { persistent: false }, changed);
-  output.on("error", failed);
-  return () => {
+  try {
+    const output = watch(join(dir, "output"), { persistent: false }, changed);
+    output.on("error", failed);
+    return () => {
+      events.close();
+      output.close();
+    };
+  } catch (error) {
     events.close();
-    output.close();
-  };
+    throw error;
+  }
 }
 
 export function foreground(dir: string, opts: Options, move: Promise<void>) {
@@ -159,7 +169,14 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
       reject(error);
     }
   }
-  const close = observe(dir, read, reject);
+  // A foreground caller may have neither a terminal nor a promotion timer keeping Node alive.
+  let close: () => void;
+  try {
+    close = observe(dir, read, reject, true);
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
   function cancel() {
     try {
       stop(dir);
