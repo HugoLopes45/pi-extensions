@@ -80,7 +80,42 @@ export function isInit(data: unknown): data is Type.Static<typeof initial> {
   );
 }
 
-export function replay(tasks: Map<number, Task>) {
+function isStopped(task: Task) {
+  return task.status === "blocked" || task.status === "failed" || task.status === "cancelled";
+}
+
+export class Plan extends Map<number, Task> {
+  resting = false;
+
+  restsAfter(changed: Task[]) {
+    if (changed.some((task) => task.status === "active")) return false;
+    return (
+      this.resting ||
+      changed.some((task) => this.get(task.id)?.status === "active" && isStopped(task))
+    );
+  }
+}
+
+const restEntry = Type.Object(
+  { rest: Type.Array(changes.items, { minItems: 1 }) },
+  { additionalProperties: false },
+);
+
+function journalChanges(tasks: Plan, data: unknown) {
+  if (Value.Check(changes, data)) return { items: data, resting: false };
+  if (!Value.Check(restEntry, data)) return;
+  const items = data.rest;
+  // A batch can finish the original active task, then stop its successor.
+  if (!tasks.resting) {
+    const current = items.find((task) => tasks.get(task.id)?.status === "active");
+    if (!current || !(isStopped(current) || (current.status === "done" && items.some(isStopped))))
+      return;
+  }
+  return { items, resting: true };
+}
+
+export function replay(tasks: Plan) {
+  tasks.resting = false;
   tasks.clear();
   let active = 0;
   let pending = 0;
@@ -90,9 +125,10 @@ export function replay(tasks: Map<number, Task>) {
       active = pending = 0;
       data = data.init;
     }
-    if (!Value.Check(changes, data)) return false;
+    const entry = journalChanges(tasks, data);
+    if (!entry) return false;
     const ids = new Set<number>();
-    for (const task of data) {
+    for (const task of entry.items) {
       const prior = tasks.get(task.id);
       if (task.id > tasks.size + 1 || ids.has(task.id) || !validChange(prior, task)) return false;
       const previous = prior?.status;
@@ -101,8 +137,13 @@ export function replay(tasks: Map<number, Task>) {
       ids.add(task.id);
       tasks.set(task.id, task);
     }
-    return active === 1 || (active === 0 && pending === 0);
+    tasks.resting = entry.resting;
+    return validFocus(tasks.resting, active, pending);
   };
+}
+
+function validFocus(resting: boolean, active: number, pending: number) {
+  return resting ? active === 0 : active === 1 || (active === 0 && pending === 0);
 }
 
 function validChange(prior: Task | undefined, task: Task) {
@@ -112,9 +153,9 @@ function validChange(prior: Task | undefined, task: Task) {
   return needsReason === (task.reason !== undefined);
 }
 
-function batch(tasks: ReadonlyMap<number, Task>, { tasks: titles, phase }: Args): Task[] {
+function batch(tasks: Plan, { tasks: titles, phase }: Args): Task[] {
   if (!titles?.length) throw new Error("Provide tasks to add.");
-  const start = !activeTask(tasks);
+  const start = !tasks.resting && !activeTask(tasks);
   return titles.map((title, i) => ({
     id: tasks.size + i + 1,
     title,
@@ -179,18 +220,27 @@ function validateFields(args: Args) {
   }
 }
 
-export function update(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
+export function update(tasks: Plan, args: Args) {
   validateFields(args);
-  if (args.action === "list") return args.history ? [...tasks.values()] : openTasks(tasks);
-  if (args.action === "init") return args.tasks?.length === 0 ? [] : batch(new Map(), args);
-  if (args.action === "add") return batch(tasks, args);
   if (args.action === "update") return editBatch(tasks, args);
+  const result = single(tasks, args);
+  return {
+    result,
+    resting: args.action !== "init" && tasks.restsAfter(result),
+  };
+}
+
+function single(tasks: Plan, args: Args) {
+  if (args.action === "list") return args.history ? [...tasks.values()] : openTasks(tasks);
+  if (args.action === "init") return args.tasks?.length === 0 ? [] : batch(new Plan(), args);
+  if (args.action === "add") return batch(tasks, args);
   return edit(tasks, args);
 }
 
-function editBatch(tasks: ReadonlyMap<number, Task>, { updates }: Args) {
+function editBatch(tasks: Plan, { updates }: Args) {
   if (!updates?.length) throw new Error("Provide updates.");
-  const draft = new Map<number, Task>();
+  const draft = new Plan();
+  draft.resting = tasks.resting;
   for (const task of tasks.values()) {
     if (isOpen(task)) draft.set(task.id, task);
   }
@@ -200,19 +250,25 @@ function editBatch(tasks: ReadonlyMap<number, Task>, { updates }: Args) {
     validateFields(change);
     if (seen.has(change.id)) throw new Error("Duplicate task id.");
     seen.add(change.id);
-    for (const task of edit(draft, change)) {
+    const edits = edit(draft, change);
+    draft.resting = draft.restsAfter(edits);
+    for (const task of edits) {
       draft.set(task.id, task);
       changed.set(task.id, task);
     }
   }
-  return [...changed.values()];
+  return { result: [...changed.values()], resting: draft.resting };
 }
 
-function edit(tasks: ReadonlyMap<number, Task>, args: Args): Task[] {
+export function canComplete(task: Task, resting: boolean) {
+  return !resting && actionable(task);
+}
+
+function edit(tasks: Plan, args: Args): Task[] {
   const task = args.id && tasks.get(args.id);
   if (!task || !isOpen(task)) throw new Error("Choose an open task id from todo list.");
-  if (args.action === "done" && !actionable(task))
-    throw new Error("Use start to resume a blocked or failed task before marking it done.");
+  if (args.action === "done" && !canComplete(task, tasks.resting))
+    throw new Error("Use start before marking a pending, blocked or failed task done.");
   if (args.action === "rename") {
     if (!validTitle(args.title)) throw new Error(invalidTitle);
     return [{ ...task, title: args.title }];
@@ -224,7 +280,7 @@ function transition(tasks: ReadonlyMap<number, Task>, task: Task, args: Args) {
   const { reason: _, ...item } = task;
   if (args.action === "start") return focusTask(tasks, item);
   const result = [finish(item, args)];
-  if (task.status === "active") {
+  if (task.status === "active" && args.action === "done") {
     const next = nextPending(tasks, task);
     if (next) result.push({ ...next, status: "active" });
   }

@@ -49,7 +49,11 @@ If a request starts without open tasks, Pi can send one hidden reminder per bran
 
 After 12 successful editing calls (`edit`, `write`, `ast_edit`), Pi reminds the model about active and pending tasks. Each edit counts, including calls in a batch. If no progress reminder has appeared, 12 successful work rounds also trigger one reminder. A round counts once if any non-Todo tool succeeds, including shell or codemode. This fallback shares the same budget and restarts the edit interval. Reading the list restarts both intervals. A task change or a new user request resets the two-reminder limit. Blocked and failed tasks do not trigger reminders.
 
-The first task starts automatically. Completing, blocking, failing or cancelling the active task starts the next pending task in its phase, then the earliest pending task elsewhere.
+The first task starts automatically. Completing the active task starts the next pending task in its phase, then the earliest pending task elsewhere.
+
+Blocking, failing or cancelling the active task leaves the plan idle. Adding tasks does not restart it, even after cancelling the last task. Idle plans do not send reminders or suggest a next task. Use `start` before completing pending work, or `init` for a new objective. A grouped update can stop one task and explicitly start another.
+
+Existing journals retain their recorded active task. Older Todo versions cannot replay the new idle entries. Upgrade other clients before sharing these branches.
 
 | State       | Meaning                                                                                 |
 | ----------- | --------------------------------------------------------------------------------------- |
@@ -76,6 +80,7 @@ const { tasks } = await tools.todo({
   updates: [
     { action: "done", id: 1 },
     { action: "block", id: 2, reason: "Waiting for review" },
+    { action: "start", id: 3 },
   ],
 });
 return tasks;

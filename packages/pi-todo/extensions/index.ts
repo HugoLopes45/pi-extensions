@@ -16,6 +16,7 @@ import { acknowledgement, line, page, recoveryNote, show } from "../src/todo-ren
 import {
   invalidTitle,
   actionable,
+  canComplete,
   isOpen,
   openTasks,
   outputSchema,
@@ -24,6 +25,7 @@ import {
   update,
   validTitle,
   isInit,
+  Plan,
   type Args,
   type Task,
 } from "../src/todo-session.js";
@@ -46,10 +48,14 @@ function startLabel(task: Task) {
   return task.status === "blocked" ? "Resume" : "Start";
 }
 
-async function chooseAction(task: Task, ctx: ExtensionContext): Promise<Args | undefined> {
+async function chooseAction(
+  task: Task,
+  ctx: ExtensionContext,
+  resting: boolean,
+): Promise<Args | undefined> {
   const { id, title } = task;
   const actions = ["Block", "Mark failed", "Rename", "Cancel task"];
-  if (actionable(task)) actions.unshift("Mark done");
+  if (canComplete(task, resting)) actions.unshift("Mark done");
   if (task.status !== "active") actions.unshift(startLabel(task));
   const choice = await ctx.ui.select(title, actions);
   switch (choice) {
@@ -107,7 +113,11 @@ function unfinished(tasks: Iterable<Task>) {
     else if (task.status === "blocked") blocked++;
   }
   if (remaining + failed + blocked === 0) return;
-  const counts = Object.entries({ actionable: remaining, failed, blocked })
+  const counts = Object.entries({
+    [active ? "actionable" : "pending"]: remaining,
+    failed,
+    blocked,
+  })
     .filter(([, count]) => count > 0)
     .map(([label, count]) => `${count} ${label}`);
   const next = active ? ` Next: #${active.id} ${active.title}` : "";
@@ -118,7 +128,7 @@ function unfinished(tasks: Iterable<Task>) {
 }
 
 export default function todo(pi: ExtensionAPI) {
-  const tasks = new Map<number, Task>();
+  const tasks = new Plan();
   let valid = true;
   function restore(_event: unknown, ctx: ExtensionContext) {
     const restoreEntry = replay(tasks);
@@ -143,7 +153,7 @@ export default function todo(pi: ExtensionAPI) {
     cycle =
       event.messageType === "user" && valid
         ? {
-            roundsLeft: [...tasks.values()].some(isOpen) ? 0 : 3,
+            roundsLeft: tasks.resting || [...tasks.values()].some(isOpen) ? 0 : 3,
             workRounds: 0,
             edits: 0,
             nudges: 0,
@@ -193,7 +203,7 @@ export default function todo(pi: ExtensionAPI) {
     cycle.edits = 0;
     const work = openTasks(tasks).filter(actionable);
     const [active] = work;
-    if (!active) return;
+    if (active?.status !== "active") return;
     cycle.nudges++;
     return reminder(
       event,
@@ -241,7 +251,7 @@ export default function todo(pi: ExtensionAPI) {
   });
   function apply(args: Args, ctx: ExtensionContext) {
     if (!valid) throw new Error(invalidJournal);
-    const result = update(tasks, args);
+    const { result, resting } = update(tasks, args);
     if (cycle) cycle.roundsLeft = 0;
     if (args.action === "list") {
       if (cycle) cycle.edits = cycle.workRounds = 0;
@@ -250,18 +260,19 @@ export default function todo(pi: ExtensionAPI) {
         expanded: undefined,
       };
     }
-    record(result, args.action === "init", ctx);
+    record(result, args.action === "init", resting, ctx);
     return {
       ...(result.length ? acknowledgement(result, args.action) : { text: "Todo list cleared." }),
       data: { tasks: result },
     };
   }
-  function record(result: Task[], init: boolean, ctx: ExtensionContext) {
+  function record(result: Task[], init: boolean, resting: boolean, ctx: ExtensionContext) {
     const changed = init
       ? result
       : result.filter((task) => !isDeepStrictEqual(tasks.get(task.id), task));
     if (!init && !changed.length) return;
-    pi.appendEntry(key, init ? { init: changed } : changed);
+    pi.appendEntry(key, init ? { init: changed } : resting ? { rest: changed } : changed);
+    tasks.resting = resting;
     if (cycle) cycle = { roundsLeft: 0, workRounds: 0, edits: 0, nudges: 0 };
     if (init) tasks.clear();
     for (const task of changed) tasks.set(task.id, task);
@@ -312,7 +323,7 @@ export default function todo(pi: ExtensionAPI) {
     const selected = await ctx.ui.select("Tasks", items.map(line));
     const task = items.find((t) => line(t) === selected);
     if (!task) return;
-    const args = await chooseAction(task, ctx);
+    const args = await chooseAction(task, ctx, tasks.resting);
     if (tasks.get(task.id) !== task) {
       ctx.ui.notify("Task changed. Open /todo again.", "warning");
       return;
@@ -327,7 +338,7 @@ export default function todo(pi: ExtensionAPI) {
       "Use todo for 3+ steps or requested checklists. Batch all items with the first work call. Mark verified tasks done by id. Never use a separate turn.",
     ],
     description:
-      "init: replace the current objective with tasks ([] clears). add: append only within this objective. Both accept phase. block (waiting) and fail (attempt failed) need reason. Use start before done for either. rename needs title. update batches edits. list: open unless history=true.",
+      "init: replace the current objective with tasks ([] clears). add: append only within this objective. Both accept phase. block (waiting) and fail (attempt failed) need reason. Use start before done for either. Stopping the active task with block, fail or cancel leaves work idle until start. rename needs title. update batches edits. list: open unless history=true.",
     parameters,
     outputSchema,
     annotations: {
