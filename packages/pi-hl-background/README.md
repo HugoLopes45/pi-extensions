@@ -19,7 +19,7 @@ Ask Pi to run a long command in the background. Open `/bg` to see the result.
 ## Why pi-hl-background
 
 - Send a running Bash command to the background with `/bg now`. The command keeps its original deadline and does not restart.
-- See elapsed time, progress and an estimated time remaining when the output provides enough percentage samples.
+- See elapsed time and the latest percentage. Estimates require rising, explicitly marked samples such as `progress 30%` and `progress 75%` at least one second apart. Other percentages, such as coverage, do not produce estimates.
 - Resume the same saved Pi session to recover jobs and receive notices for commands that finished while Pi was closed.
 
 Give a Bash job a short, non-sensitive `label` to identify it in the widget and `/bg`. Job numbers span the session, including its branches. An unavailable job keeps its number.
@@ -29,7 +29,7 @@ Give a Bash job a short, non-sensitive `label` to identify it in the widget and 
 Use Node.js 22.19 or later and the Node.js distribution of Pi 1.10.0 on macOS or Linux. No tmux or external timeout utility is required.
 
 1. Load the extension without another Bash replacement.
-2. Ask Pi to run `sleep 45; echo finished` with Bash. After 30 seconds the tool returns a job number.
+2. Ask Pi to run `sleep 45; echo finished` with Bash and omit `background`. By default, Bash returns a job number after 30 seconds.
 3. Type a new request or use `/bg` to check the job.
 
 ## Commands
@@ -42,11 +42,21 @@ Use Node.js 22.19 or later and the Node.js distribution of Pi 1.10.0 on macOS or
 
 ## How it works
 
-The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. A detached Node worker loads the host Pi SDK once per session. Pi's `createLocalBashOperations()` runs each direct command, streams the output and handles timeouts and cancellation. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode stay synchronous because scripts can depend on their output. Run long waits such as `gh pr checks --watch` directly with Bash and `background: true`.
+The extension uses Pi's Bash tool definition and keeps the `bash` tool name for policy checks. A detached Node worker loads the host Pi SDK once per session. Pi's `createLocalBashOperations()` runs each direct command, streams the output and handles timeouts and cancellation. Moving a command to the background changes who waits, not which process runs. Nested calls from tools such as codemode stay synchronous because scripts can depend on their output.
+
+Choose the mode for each direct Bash call:
+
+- Set `background: true` to continue independent work while the command runs.
+- Set `background: false` with a timeout when the next decision needs the original Bash result. The automatic threshold no longer applies.
+- Omit `background` or pass `null` to use the configured threshold.
+
+Even with `false`, a steer or `/bg now` can move a managed command. A job number does not prove a check passed.
 
 A priority message (steer) moves pending direct Bash calls to the background so Pi can act on the message. A follow-up waits. With `background: true`, Bash waits up to 150 ms for an immediate result before returning a job number. The handoff includes recent output, a log path and a reason: requested, threshold, shortcut or steer. The `background` tool lists jobs without arguments, reads one with `id`, or requests cancellation with `id` and `stop: true`.
 
-Pi sends grouped results to the agent without printing them in chat. You get one alert per batch for failures or uncertain results, and one summary for unreported results on resume. Check individual outputs with `/bg`. Stopped jobs and final results the agent inspected before notification are skipped. A completion can trigger another model turn, including a billable request. A newer prompt, a pending message, a restored job or a manual stop suppresses automatic continuation for that job. Open the same saved session to recover jobs. The widget disappears when no jobs run.
+While Pi works, Background holds completed results until the agent would otherwise finish. Pi receives one hidden summary of unread results at that point. Reading a finished job with the agent tool removes it from the summary. Opening `/bg` yourself does not. A later result can still trigger another model request, including a billable one.
+
+You get one alert for failures or uncertain results accumulated during a run. Idle completions are grouped over 100 ms. Use `/bg` for details. A correction, branch change or cancellation prevents old jobs from waking the agent. An editor draft or queued message also takes priority. Restored and stopped jobs never request a new turn. Open the same saved session to recover jobs and see one summary of unreported results. The widget shows up to two jobs and prioritizes a job silent for ten minutes. Short terminals show IDs and percentages as space permits. The widget disappears when no jobs run.
 
 ## Settings
 
@@ -65,7 +75,7 @@ A Bash timeout still applies from launch. For example, a 2400-second timeout doe
 - The first direct Bash call starts the worker. After Pi exits, the worker stays alive until its jobs finish. Use non-interactive commands. The extension cannot take over a command that started before it loaded.
 - Job output stays in private `/tmp/hl-bg-*` directories. Logs can contain sensitive data. Each log retains the first 16 MiB and, on overflow, a truncation marker and up to 3800 trailing bytes at completion. This limit does not apply to files the command writes. Remove old logs through `/bg`. The operating system can remove them. Jobs do not survive a reboot.
 - On resume, a missing worker process without a recorded exit yields `worker lost` and frees its job slot. The command may still be running. Inspect its effects before retrying. Older jobs without worker metadata and reused process IDs can still appear running.
-- A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
+- The monitor checks once more after attaching file watchers to catch early output or completion. Redrawing the widget never reads logs. A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
 - This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.
 
 ## Contributing

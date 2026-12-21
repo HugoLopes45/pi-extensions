@@ -93,8 +93,15 @@ export default function background(pi: ExtensionAPI) {
   const jobs: (Static<typeof savedJob> | undefined)[] = [];
   let observer: ReturnType<typeof monitor> | undefined;
   pi.on("before_agent_start", (event) => {
-    if (event.messageType === "user") observer?.newPrompt();
+    if (event.messageType === "user") observer?.invalidate();
   });
+  pi.on("input", (event) => {
+    if (event.streamingBehavior) observer?.invalidate();
+  });
+  pi.on("session_tree", () => observer?.invalidate());
+  pi.on("agent_start", () => observer?.start());
+  pi.on("agent_before_settle", (event) => observer?.beforeSettle(event));
+  pi.on("agent_settled", (event) => observer?.settled(event.aborted));
   pi.on("session_shutdown", () => {
     worker.dispose();
     observer?.dispose();
@@ -106,11 +113,11 @@ export default function background(pi: ExtensionAPI) {
     session: string,
     dir: string,
     opts: Options,
-    requested: boolean,
+    background: boolean | undefined,
     after: number,
   ) {
     const move = Promise.withResolvers<void>();
-    let reason: Job["reason"] = requested ? "requested" : "threshold";
+    let reason: Job["reason"] = background ? "requested" : "threshold";
     function promote(cause: Job["reason"]) {
       reason = cause;
       move.resolve();
@@ -119,7 +126,8 @@ export default function background(pi: ExtensionAPI) {
     const unsubscribe = subscribeSteering(session, () => promote("steer"));
     if (hasSteering(session)) promote("steer");
     // Let immediate shell failures return as ordinary tool results.
-    const timer = setTimeout(move.resolve, requested ? 150 : after * 1000);
+    const timer =
+      background === false ? undefined : setTimeout(move.resolve, background ? 150 : after * 1000);
     try {
       const code = await foreground(dir, opts, move.promise);
       return code ?? reason;
@@ -156,7 +164,7 @@ export default function background(pi: ExtensionAPI) {
       try {
         if (!Value.Check(savedJob, data) || !owned(data.dir, session)) continue;
         jobs[id - 1] = data;
-        observer.track(data.dir, id, true, data.label);
+        observer.track(data.dir, id, undefined, data.label);
       } catch (error) {
         if (errorCode(error) === "ENOENT") {
           jobs[id - 1] = undefined;
@@ -184,7 +192,7 @@ export default function background(pi: ExtensionAPI) {
       ...native,
       promptGuidelines: [
         ...(native.promptGuidelines ?? []),
-        "Use bash directly for long commands and waits, not inside codemode. Only direct calls can move to the background. Set background: true for known long waits.",
+        "Use bash directly for long commands, not inside codemode. Set background: true for independent work, false with a timeout when you need the result next. Omit for automatic handoff.",
       ],
       outputSchema: Type.Union([
         native.outputSchema,
@@ -196,7 +204,7 @@ export default function background(pi: ExtensionAPI) {
         background: Type.Optional(
           Type.Boolean({
             description:
-              "Start a long command in the background after a brief startup check. Use background to inspect the job.",
+              "True requests early handoff; false disables timed handoff; omit for automatic handoff. Steering or /bg now can still move a managed command.",
           }),
         ),
       }),
@@ -214,11 +222,13 @@ export default function background(pi: ExtensionAPI) {
         const managed = direct && !full;
         if (full && args.background)
           throw new Error("Background job limit reached. Wait for a job to finish or stop one.");
+        // A steer can change the request while the command is still in the foreground.
+        const started = current.revision();
         const slot = Symbol();
         const operations: BashOperations = {
           async exec(command, cwd, opts) {
             const dir = await worker.start(session, command, cwd, opts, shellPath);
-            const result = await wait(id, session, dir, opts, args.background === true, after);
+            const result = await wait(id, session, dir, opts, args.background, after);
             if (typeof result === "number") return { exitCode: result };
             const saved = args.label ? { dir, label: args.label } : { dir };
             pi.appendEntry(namespace, args.label ? saved : dir);
@@ -228,7 +238,7 @@ export default function background(pi: ExtensionAPI) {
               log_path: dir + "/output",
             };
             reserved.delete(slot);
-            current.track(dir, job.id, false, args.label);
+            current.track(dir, job.id, started, args.label);
             throw new Promoted(job, tail(dir));
           },
         };
@@ -280,6 +290,8 @@ export default function background(pi: ExtensionAPI) {
     );
   }
   function details(dir: string, id: number, reader: "user" | "agent") {
+    // Reading a finished job in the UI must not consume the agent's notification.
+    if (reader === "user") observer?.refresh(id);
     const { state, text: result } = readStatus(dir, id);
     let output: string;
     try {
