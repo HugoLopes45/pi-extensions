@@ -2,6 +2,32 @@ import { expect, it } from "vitest";
 
 import { trackRepetition } from "../src/continuation.js";
 
+it("counts denied status calls across different tools until a valid report", () => {
+  const observe = trackRepetition();
+  const status = () => observe("goal_status", {}, [], true);
+  expect(status()).toBeUndefined();
+  observe("read", { path: "a" }, [], false);
+  expect(status()).toBeUndefined();
+  observe("read", { path: "b" }, [], false);
+  expect(status()).toBe("warn");
+  observe("read", { path: "c" }, [], false);
+  expect(status()).toBe("pause");
+  observe("goal", { item: 1 }, [], false);
+  expect(status()).toBeUndefined();
+});
+
+it("ignores nested object order but preserves array order and values", () => {
+  const observe = trackRepetition();
+  const call = (options: object) =>
+    observe("read", { options: [options] }, [{ text: "same" }], false);
+  expect(call({ a: 1, b: [1, 2] })).toBeUndefined();
+  expect(call({ b: [1, 2], a: 1 })).toBeUndefined();
+  expect(call({ a: 1, b: [1, 2] })).toBe("warn");
+  expect(call({ a: 1, b: [2, 1] })).toBeUndefined();
+  expect(call({ a: 1, b: [2, 1] })).toBeUndefined();
+  expect(call({ a: 2, b: [2, 1] })).toBeUndefined();
+});
+
 it("pauses on the third consecutive invalid goal report", () => {
   const check = trackRepetition();
   expect(check("goal", { item: 1 }, "failed", true)).toBeUndefined();

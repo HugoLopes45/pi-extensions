@@ -65,7 +65,7 @@ Start with one objective line. Each section is optional and can appear once, in 
 | `confirmed by user` | You accepted the prose criteria.                                                              |
 | `stale`             | An earlier observation is no longer current. Repeat required command checks before finishing. |
 
-Use only read-only commands as checks. A rewritten command does not verify the original check. Edits, writes, other shell commands and unknown tools can invalidate results, even on failure. Running `!` or `!!` pauses the goal. Resuming requires fresh command checks. Changes outside Pi are not tracked. A completed report describes that point in the session, not the current working tree.
+Use only read-only commands as checks. A rewritten command does not verify the original check. Edits, writes, other shell commands and unknown tools can invalidate results, even on failure. Running `!` or `!!` pauses the goal. Resuming requires fresh command checks. Pi also marks evidence stale after writes while paused or blocked. Changes outside Pi are not tracked. A completed report describes that point in the session, not the current working tree.
 
 ## Footer
 
@@ -90,7 +90,13 @@ Use only read-only commands as checks. A rewritten command does not verify the o
 
 The model calls `goal` with the item number and evidence. It can cite the latest available tool result using `ref`. Item zero records a blocker. Plain text such as “done” does not close an item. The tool cannot change the budget or replace the goal.
 
-Pi pauses after two unanswered reminders or three consecutive invalid reports. It warns after three identical cycles of one to four tool calls, then pauses if the cycle repeats. Different inputs or outputs do not count as identical work.
+Pi pauses after two unanswered reminders or three consecutive invalid reports. The first success of each required command cancels one outstanding reminder. Repeating that command earns no extra reminders. Pi ignores the order of object keys when comparing calls. It warns after three identical cycles of one to four tool calls, then pauses if the cycle repeats. Different inputs or outputs do not count as identical work.
+
+While a goal is paused or blocked, Pi tells the model not to continue it. The notice includes progress and known stop reasons, not the objective or free-form blocker text. Use `/goal show` to inspect the goal and `/goal resume` to restart it.
+
+Ask the model to call `goal_status` to inspect a paused or blocked goal on this branch without resuming it. The result is visible in session history. It returns progress, a known stop reason and the objective or first open item in at most 1,000 UTF-16 code units. It omits evidence and free-form blocker text. During an active goal, Pi rejects status requests, warns on the third and pauses on the fourth without a valid report. Use `/goal show` instead to read the full report yourself.
+
+Task reminders do not resume a paused goal. If Background explicitly requests a continuation, Goal can share that request with a reminder. A background handoff does not verify a command.
 
 The last report or a blocker ends the run immediately. Pi shows the report without asking the model for another reply. Use `/goal` to inspect all reports.
 
@@ -108,6 +114,10 @@ Pi saves the goal on the session branch before the first reply. Switching branch
 **Budget reached.** Check usage with `/goal`. Set a higher total with `/goal budget N`, then run `/goal resume`.
 
 **Startup interrupted.** If an input hook or a sign-in error prevented startup, retry the same command once Pi is idle. Use `/goal pause` before starting a different goal.
+
+**User input pending.** A new message paused the goal. Pi handles the message separately. Run `/goal resume` when you want to continue the goal.
+
+**No goal report.** A tool succeeded, but no deliverable was reported before the reminders ran out. Writes and progress summaries do not count as reports. The last reminder warns before the pause.
 
 **No new evidence.** Inspect the work before resuming. If the task is too broad, clear it and enter smaller deliverables.
 
