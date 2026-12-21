@@ -23,23 +23,28 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, onTestFinished } from "vitest";
 
+import goalExtension from "../extensions/index.js";
 import { restore } from "../src/goal.js";
 
 async function start({
   retry = false,
   extensions = [],
+  beforeGoal,
   manager,
   compact = false,
   ui,
 }: {
   retry?: boolean;
   extensions?: ExtensionFactory[];
+  beforeGoal?: ExtensionFactory;
   manager?: SessionManager;
   compact?: boolean;
   ui?: Partial<Pick<ExtensionUIContext, "confirm" | "getEditorText" | "notify">>;
 } = {}) {
   const cwd = import.meta.dirname;
-  const faux = fauxProvider({ models: [{ id: "test", contextWindow: 32000, maxTokens: 4096 }] });
+  const faux = fauxProvider({
+    models: [{ id: "test", contextWindow: 32000, maxTokens: 4096 }],
+  });
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsStore: new InMemoryModelsStore(),
@@ -48,7 +53,10 @@ async function start({
   modelRuntime.registerNativeProvider(faux.provider);
   const settingsManager = SettingsManager.inMemory({
     retry: { enabled: retry, maxRetries: 1, baseDelayMs: 1 },
-    compaction: { reserveTokens: compact ? 30000 : 1000, keepRecentTokens: 100 },
+    compaction: {
+      reserveTokens: compact ? 30000 : 1000,
+      keepRecentTokens: 100,
+    },
   });
   let settled = Promise.withResolvers<void>();
   const resourceLoader = new DefaultResourceLoader({
@@ -60,8 +68,8 @@ async function start({
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: extensions,
-    additionalExtensionPaths: [resolve(cwd, "../extensions/index.ts")],
+    extensionFactories: beforeGoal ? [beforeGoal, goalExtension] : extensions,
+    additionalExtensionPaths: beforeGoal ? [] : [resolve(cwd, "../extensions/index.ts")],
   });
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
@@ -114,7 +122,10 @@ it.each(["pause", "clear"])(
       return fauxAssistantMessage("Stopping");
     });
     expect(cancelled).toBe(true);
-    const paused: unknown = expect.objectContaining({ status: "paused", reason: "User request" });
+    const paused: unknown = expect.objectContaining({
+      status: "paused",
+      reason: "User request",
+    });
     expect(state()).toEqual(action === "clear" ? null : paused);
     expect(faux.state.callCount).toBe(1);
     let prompt = "";
@@ -137,7 +148,11 @@ it("preserves structured constraints across successive compactions", async () =>
         pi.on("turn_end", (event) => ({
           entries: [
             ...event.entries,
-            { type: "compaction", firstKeptEntryId: null, summary: "Checkpoint" },
+            {
+              type: "compaction",
+              firstKeptEntryId: null,
+              summary: "Checkpoint",
+            },
           ],
         }));
       },
@@ -177,7 +192,10 @@ it("warns before stopping identical tool cycles without another request", async 
     report(1, "Unexpected"),
   );
   expect(prompt).toContain("Repeated");
-  expect(state()).toMatchObject({ status: "paused", reason: "Repeated tool calls" });
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Repeated tool calls",
+  });
   expect(faux.state.callCount).toBe(4);
 });
 
@@ -190,7 +208,10 @@ it("pauses after three invalid reports including rejected tool arguments", async
     report(1, " "),
     report(1, "Unexpected"),
   );
-  expect(state()).toMatchObject({ status: "paused", reason: "Invalid reports" });
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Invalid reports",
+  });
   expect(faux.state.callCount).toBe(3);
 });
 
@@ -200,7 +221,11 @@ it("does not interrupt productive reads or retain their outputs in goal state", 
     "/goal Review tests",
     ...Array.from({ length: 10 }, (_, i) =>
       fauxAssistantMessage(
-        fauxToolCall("read", { path: "extension.test.ts", offset: i + 1, limit: 1 }),
+        fauxToolCall("read", {
+          path: "extension.test.ts",
+          offset: i + 1,
+          limit: 1,
+        }),
       ),
     ),
     report(1, "Inspected source"),
@@ -231,7 +256,10 @@ it("rejects a second start while awaiting input processing", async () => {
   release.resolve();
   await first;
   expect(starts).toBe(1);
-  expect(state()).toMatchObject({ items: [{ text: "First" }], status: "complete" });
+  expect(state()).toMatchObject({
+    items: [{ text: "First" }],
+    status: "complete",
+  });
 });
 
 it("cancels a delayed kickoff on clear before the provider runs", async () => {
@@ -251,7 +279,9 @@ it("cancels a delayed kickoff on clear before the provider runs", async () => {
 
 it("pauses before continuing over an editor draft", async () => {
   let draft = "";
-  const { run, state, faux } = await start({ ui: { getEditorText: () => draft } });
+  const { run, state, faux } = await start({
+    ui: { getEditorText: () => draft },
+  });
   await run(
     "/goal Wait",
     () => {
@@ -260,7 +290,10 @@ it("pauses before continuing over an editor draft", async () => {
     },
     report(1, "Unexpected"),
   );
-  expect(state()).toMatchObject({ status: "paused", reason: "Draft in editor" });
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Draft in editor",
+  });
   expect(faux.state.callCount).toBe(1);
 });
 
@@ -304,7 +337,10 @@ it("requires a fresh exact check, not an unrelated success or a statement", asyn
     report(1, "Verified command"),
   );
   expect(faux.state.callCount).toBe(7);
-  expect(state()).toMatchObject({ status: "complete", items: [{ evidence: "Verified command" }] });
+  expect(state()).toMatchObject({
+    status: "complete",
+    items: [{ evidence: "Verified command" }],
+  });
   expect(JSON.stringify(state())).toContain('"ref":');
 });
 
@@ -324,7 +360,10 @@ it("does not credit a command rewritten by another extension", async () => {
     report(1, "Claimed"),
     report(0, "No matching check"),
   );
-  expect(state()).toMatchObject({ status: "blocked", reason: "No matching check" });
+  expect(state()).toMatchObject({
+    status: "blocked",
+    reason: "No matching check",
+  });
 });
 
 it("requires fresh proof after a rewritten check fails another declared check", async () => {
@@ -388,7 +427,10 @@ it("pauses and stales command proof when the user runs a shell command", async (
       return report(1, "Unexpected");
     },
   );
-  expect(state()).toMatchObject({ status: "paused", checks: [{ stale: true }] });
+  expect(state()).toMatchObject({
+    status: "paused",
+    checks: [{ stale: true }],
+  });
 });
 
 it("does not accept an automatic background handoff as a completed check", async () => {
@@ -404,7 +446,10 @@ it("does not accept an automatic background handoff as a completed check", async
             return {
               content: [{ type: "text", text: "ready" }],
               details: undefined,
-              structuredContent: { background: { id: 1, reason: "threshold" }, output: "ready" },
+              structuredContent: {
+                background: { id: 1, reason: "threshold" },
+                output: "ready",
+              },
             };
           },
         });
@@ -436,7 +481,11 @@ it("restores a completed exact check only on a branch with its result", async ()
   const completed = restore(state(), branch);
   expect(completed?.status).toBe("complete");
   // Older snapshots recorded the launch ID even when Bash returned before exit.
-  const legacy = { text: "`printf ready`", ref: result.id, callId: result.message.toolCallId };
+  const legacy = {
+    text: "`printf ready`",
+    ref: result.id,
+    callId: result.message.toolCallId,
+  };
   expect(restore({ ...completed, checks: [legacy] }, branch)).toBeUndefined();
   expect(
     restore(
@@ -566,7 +615,10 @@ it("finishes a prose check only after confirmation and shows a local report", as
     ui: { confirm: async () => true, notify: (text) => notices.push(text) },
   });
   await run("/goal Review\nChecks:\n- Looks readable", report(1, "Inspected"));
-  expect(state()).toMatchObject({ status: "complete", checks: [{ confirmed: true }] });
+  expect(state()).toMatchObject({
+    status: "complete",
+    checks: [{ confirmed: true }],
+  });
   expect(notices.join(" ")).toContain("confirmed");
   expect(faux.state.callCount).toBe(1);
 });
@@ -687,7 +739,11 @@ it("aborts pending work when the user lowers a spent budget between requests", a
     fauxAssistantMessage("Unexpected"),
   );
   expect(cancelled).toBe(true);
-  expect(state()).toMatchObject({ status: "paused", reason: "Budget reached", budget: 1 });
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Budget reached",
+    budget: 1,
+  });
   expect(faux.state.callCount).toBe(1);
 });
 
@@ -701,7 +757,11 @@ it("keeps live requirements on the first request after a turn-end compaction", a
             return {
               entries: [
                 ...event.entries,
-                { type: "compaction", summary: "Short summary", firstKeptEntryId: null },
+                {
+                  type: "compaction",
+                  summary: "Short summary",
+                  firstKeptEntryId: null,
+                },
               ],
             };
         });
@@ -816,10 +876,306 @@ it("continues after a premature final answer and requires evidence for every lin
   expect(content.text).not.toContain("Parser accepts CSV");
 });
 
+it.each(["blocked", "paused", "complete"])(
+  "tracks writes after a %s goal without changing its status",
+  async (status) => {
+    const { run, state } = await start();
+    const file = resolve(mkdtempSync(resolve(tmpdir(), "goal-proof-")), "result");
+    const end =
+      status === "paused"
+        ? ["a", "b", "c"].map((s) => fauxAssistantMessage(s))
+        : [report(status === "blocked" ? 0 : 1, "checked")];
+    await run(
+      "/goal Review\nChecks:\n- `printf ok`",
+      fauxAssistantMessage(fauxToolCall("bash", { command: "printf ok" })),
+      ...end,
+    );
+    expect(state()).toMatchObject({ status, checks: [{ exitCode: 0 }] });
+    await run(
+      "change",
+      fauxAssistantMessage(fauxToolCall("write", { path: file, content: "changed" })),
+      fauxAssistantMessage("done"),
+    );
+    expect(state()).toMatchObject({ status, checks: [{ exitCode: 0 }] });
+    expect(JSON.stringify(state()).includes('"stale":true')).toBe(status !== "complete");
+  },
+);
+
+it("grants one reminder for the first required success but not a rerun", async () => {
+  const { run, state, session } = await start();
+  const check = () => fauxAssistantMessage(fauxToolCall("bash", { command: "printf ok" }));
+  await run(
+    "/goal Review\nChecks:\n- `printf ok`",
+    fauxAssistantMessage("a"),
+    fauxAssistantMessage("b"),
+    check(),
+    fauxAssistantMessage("c"),
+    check(),
+    fauxAssistantMessage("d"),
+    report(1, "extra"),
+  );
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "No goal report",
+  });
+  expect(
+    session.messages.filter((m) => m.role === "custom" && m.content === "Goal checkpoint."),
+  ).toHaveLength(3);
+});
+
+const inspectGoal = () => fauxAssistantMessage(fauxToolCall("goal_status", {}));
+
+it("reads bounded suspended data only on the current branch without recording progress", async () => {
+  const { run, session, state } = await start();
+  const status = async () => {
+    await run("inspect", inspectGoal(), fauxAssistantMessage("noted"));
+    const result = session.messages.findLast(
+      (m) => m.role === "toolResult" && m.toolName === "goal_status",
+    );
+    if (result?.role !== "toolResult" || result.content[0]?.type !== "text")
+      throw new Error("Missing status");
+    return { text: result.content[0].text, error: result.isError };
+  };
+  await run(
+    "/goal PRIVATE_TITLE " + "🎯".repeat(1500) + "\nDeliverables:\n- A\n- B",
+    report(1, "PRIVATE_PROOF"),
+    report(0, "PRIVATE_BLOCKER"),
+  );
+  const stopped = state();
+  const point = session.sessionManager.getLeafId();
+  if (!point) throw new Error("No branch point");
+  const result = await status();
+  expect(result.error).toBe(false);
+  expect(result.text.length).toBeLessThanOrEqual(1000);
+  expect(result.text).toContain("PRIVATE_TITLE");
+  expect(result.text).not.toMatch(/PRIVATE_PROOF|PRIVATE_BLOCKER|Open deliverables/);
+  expect(JSON.parse(result.text)).toMatchObject({
+    status: "blocked",
+    truncated: true,
+  });
+  expect(state()).toEqual(stopped);
+  await session.prompt("/goal clear");
+  expect((await status()).error).toBe(true);
+  await run("/goal Other objective", ...["a", "b", "c"].map((s) => fauxAssistantMessage(s)));
+  const other = await status();
+  expect(other.text).toContain("Other objective");
+  expect(other.text).not.toContain("PRIVATE_TITLE");
+  await session.navigateTree(point);
+  expect((await status()).text).toBe(result.text);
+  await run("/goal resume", report(2, "done"));
+  expect((await status()).error).toBe(true);
+});
+
+it("refuses active status without invalidating command proof or granting credit", async () => {
+  const { run, state, session } = await start();
+  await run(
+    "/goal Review\nChecks:\n- `printf ok`",
+    fauxAssistantMessage(fauxToolCall("bash", { command: "printf ok" })),
+    inspectGoal(),
+    report(1, "checked"),
+  );
+  expect(
+    session.messages.find((m) => m.role === "toolResult" && m.toolName === "goal_status"),
+  ).toMatchObject({ isError: true });
+  expect(state()).toMatchObject({
+    status: "complete",
+    checks: [{ exitCode: 0 }],
+  });
+});
+
+it("does not let status reset invalid reports or evade repetition limits", async () => {
+  const { run, state } = await start();
+  await run(
+    "/goal Review",
+    report(2, "bad"),
+    inspectGoal(),
+    report(2, "bad"),
+    inspectGoal(),
+    report(2, "bad"),
+    report(1, "unexpected"),
+  );
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Invalid reports",
+  });
+  await run(
+    "/goal resume",
+    inspectGoal(),
+    inspectGoal(),
+    inspectGoal(),
+    inspectGoal(),
+    report(1, "unexpected"),
+  );
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "Repeated tool calls",
+  });
+});
+
+it("warns before pausing without a report despite three successful writes", async () => {
+  const { run, session, state, faux } = await start();
+  const dir = mkdtempSync(resolve(tmpdir(), "goal-progress-"));
+  const write = (i: number) =>
+    fauxAssistantMessage(fauxToolCall("write", { path: resolve(dir, String(i)), content: "done" }));
+  let prompt = "";
+  await run(
+    "/goal Produce files",
+    write(1),
+    fauxAssistantMessage("one"),
+    write(2),
+    fauxAssistantMessage("two"),
+    (context) => {
+      prompt = JSON.stringify(context.messages);
+      return write(3);
+    },
+    fauxAssistantMessage("three"),
+    report(1, "too late"),
+  );
+  expect(prompt).toContain("Last reminder");
+  expect(prompt).toContain("without a goal report");
+  expect(
+    session.messages.filter((m) => m.role === "toolResult" && m.toolName === "write" && !m.isError),
+  ).toHaveLength(3);
+  expect(faux.state.callCount).toBe(6);
+  expect(state()).toMatchObject({ status: "paused", reason: "No goal report" });
+});
+
+it.each([
+  ["pi-hl-background", { requestedContinuation: true }, 3],
+  ["pi-hl-background", { requestedContinuation: false }, 4],
+  ["pi-hl-background", { requestedContinuation: true, extra: true }, 4],
+  ["pi-hl-background", undefined, 4],
+  ["other", { requestedContinuation: true }, 4],
+] as const)(
+  "shares only an explicit Background continuation: %s %j",
+  async (customType, details, requests) => {
+    let once = true;
+    const { run, faux, state, session } = await start({
+      beforeGoal(pi) {
+        pi.on("agent_before_settle", (event) => {
+          if (!once) return;
+          once = false;
+          return {
+            continue: true,
+            entries: [
+              ...event.entries,
+              {
+                type: "custom_message",
+                customType,
+                details,
+                content: "Result",
+                display: false,
+              },
+            ],
+          };
+        });
+      },
+    });
+    await run("/goal Review", ...["a", "b", "c", "d"].map((s) => fauxAssistantMessage(s)));
+    expect(faux.state.callCount).toBe(requests);
+    expect(state()).toMatchObject({
+      status: "paused",
+      reason: "No new evidence",
+    });
+    expect(
+      session.messages.filter((m) => m.role === "custom" && m.content === "Goal checkpoint."),
+    ).toHaveLength(2);
+  },
+);
+
+it("shows a live pause on steering without persisting or restarting the goal", async () => {
+  const { run, session, state, faux } = await start();
+  let prompt = "";
+  await run(
+    "/goal Private objective\nSecond lot",
+    async () => {
+      await session.steer("Change direction");
+      return fauxAssistantMessage(fauxToolCall("read", { path: "extension.test.ts", limit: 1 }));
+    },
+    (context) => {
+      prompt = JSON.stringify(context.messages);
+      return fauxAssistantMessage("Responding");
+    },
+  );
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "User input pending",
+  });
+  expect(faux.state.callCount).toBe(2);
+  expect(prompt).toContain("Change direction");
+  expect(prompt).toContain("Goal paused");
+  expect(prompt).toContain("User input pending");
+  expect(prompt).toContain("Do not continue");
+  expect(prompt).toContain("/goal resume");
+  expect(prompt).toContain("Task reminders do not authorize work on this goal.");
+  expect(prompt).toContain("Respond to the current request only.");
+  expect(prompt).not.toContain("Private objective");
+  expect(prompt).not.toContain("Open deliverables:");
+  expect(JSON.stringify(session.messages)).not.toContain("Do not continue");
+  await session.prompt("/goal clear");
+  await run("Now?", (context) => {
+    prompt = JSON.stringify(context.messages);
+    return fauxAssistantMessage("Nothing");
+  });
+  expect(prompt).not.toContain("Goal paused");
+});
+
+it.each(["budget", "confirmation"])("shows %s stops without granting permission", async (mode) => {
+  const { run, session, state } = await start({
+    ui: { confirm: async () => false },
+  });
+  if (mode === "budget")
+    await run("/goal --budget 1 Private request", fauxAssistantMessage("working"));
+  else await run("/goal Private request\nChecks:\n- human check", report(1, "ready"));
+  const stopped = state();
+  await session.reload();
+  let prompt = "";
+  await run("status", (context) => {
+    prompt = JSON.stringify(context.messages);
+    return fauxAssistantMessage("waiting");
+  });
+  expect(prompt).toContain(
+    mode === "budget" ? "Budget reached" : "Acceptance checks not confirmed",
+  );
+  expect(prompt).toContain("Do not continue");
+  expect(prompt).not.toContain("Private request");
+  expect(state()).toEqual(stopped);
+});
+
+it("keeps charges across reload and requires a fresh command on resume", async () => {
+  const { run, state, session } = await start();
+  const check = () => fauxAssistantMessage(fauxToolCall("bash", { command: "printf ready" }));
+  const usage = () =>
+    session.messages.reduce(
+      (total, m) =>
+        m.role === "assistant"
+          ? total + m.usage.input + m.usage.output + m.usage.cacheWrite
+          : total,
+      0,
+    );
+  await run("/goal Review\nChecks:\n- `printf ready`", check(), report(0, "waiting"));
+  const used = usage();
+  expect(used).toBeGreaterThan(0);
+  expect(state()).toMatchObject({ status: "blocked", used });
+  await session.reload();
+  await session.prompt("/goal show");
+  expect(state()).toMatchObject({ status: "blocked", used });
+  await run("/goal resume", report(1, "premature"), check(), report(1, "fresh"));
+  expect(usage()).toBeGreaterThan(used);
+  expect(state()).toMatchObject({
+    status: "complete",
+    used: usage(),
+    items: [{ evidence: "fresh" }],
+  });
+});
+
 it("stops after two reminders without progress, preserving the original goal", async () => {
   const { run, state, session } = await start();
   await run("/goal Fix import", ...["One", "Two", "Three"].map((s) => fauxAssistantMessage(s)));
-  expect(state()).toMatchObject({ status: "paused", reason: "No new evidence" });
+  expect(state()).toMatchObject({
+    status: "paused",
+    reason: "No new evidence",
+  });
   await session.prompt("/goal Another goal");
   expect(state()).toMatchObject({ items: [{ text: "Fix import" }] });
 });
@@ -827,7 +1183,10 @@ it("stops after two reminders without progress, preserving the original goal", a
 it("keeps blockers across reload, resumes explicitly, and restores the selected branch", async () => {
   const { run, state, session } = await start();
   await run("/goal Check invoices", report(0, "Need a fixture"));
-  expect(state()).toMatchObject({ status: "blocked", reason: "Need a fixture" });
+  expect(state()).toMatchObject({
+    status: "blocked",
+    reason: "Need a fixture",
+  });
   const point = session.sessionManager.getLeafId();
   if (!point) throw new Error("Missing branch point");
   await session.reload();
@@ -855,7 +1214,10 @@ it("leaves no active objective after provider authentication fails", async () =>
   const { run, state, faux } = await start({ retry: true });
   await run(
     "/goal Review",
-    fauxAssistantMessage("Denied", { stopReason: "error", errorMessage: "401 Unauthorized" }),
+    fauxAssistantMessage("Denied", {
+      stopReason: "error",
+      errorMessage: "401 Unauthorized",
+    }),
     report(1, "Unexpected"),
   );
   expect(state()).toMatchObject({ status: "paused" });
@@ -958,7 +1320,10 @@ it("retains the preceding successful tool on a branch ending at a partial report
   if (!read || !point) throw new Error("Missing tool results");
   await session.navigateTree(point.id);
   await session.prompt("/goal budget 50000");
-  expect(state()).toMatchObject({ status: "paused", lastTool: `read #${read.id}` });
+  expect(state()).toMatchObject({
+    status: "paused",
+    lastTool: `read #${read.id}`,
+  });
 });
 
 it("shows the successful tool on a branch ending at its result", async () => {
@@ -980,7 +1345,10 @@ it("shows the successful tool on a branch ending at its result", async () => {
   if (!result) throw new Error("Missing read result");
   await session.navigateTree(result.id);
   await session.prompt("/goal budget 50000");
-  expect(state()).toMatchObject({ status: "paused", lastTool: `read #${result.id}` });
+  expect(state()).toMatchObject({
+    status: "paused",
+    lastTool: `read #${result.id}`,
+  });
 });
 
 it("retains usage and refuses to resume under the exhausted total budget", async () => {
