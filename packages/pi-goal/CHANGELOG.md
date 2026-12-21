@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+### Minor Changes
+
+- Inspect paused goals with `goal_status`, see why work stopped, and get clearer reminders and more reliable evidence and repetition checks.
+
 ## 1.0.0
 
 ### Major Changes
