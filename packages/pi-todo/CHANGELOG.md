@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+### Minor Changes
+
+- Keep pending work idle after blocking, failing or cancelling the active task. Use `start` to continue. Older clients cannot replay new idle journal entries.
+
 ## 1.0.1
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # pi-hl-lsp
 
+## 2.0.1
+
+### Patch Changes
+
+- Check callers of edited declarations in larger files, flag incomplete checks, and distinguish Unicode identifiers and errors with matching message prefixes.
+
 ## 2.0.0
 
 ### Major Changes

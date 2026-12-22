@@ -1,6 +1,6 @@
 {
   "name": "pi-hl-lsp",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Qualified language-server observations and file-aware navigation for Pi.",
   "keywords": [
     "language-server",
