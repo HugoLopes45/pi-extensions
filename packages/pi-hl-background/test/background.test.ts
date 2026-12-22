@@ -814,6 +814,47 @@ it("preserves the error without waking after Escape during a later boundary hand
   expect(notices).toHaveLength(1);
 });
 
+it.each([
+  ["wakes", "continued", true, 4],
+  ["does not wake", "final", false, 2],
+])("%s the agent after a %s error", async (_name, _kind, resume, calls) => {
+  const { session, faux } = await start(30, undefined, 16, undefined, [
+    (pi) => {
+      let failed = "";
+      pi.on("turn_end", (event) => {
+        if (event.message.role === "assistant" && event.message.stopReason === "error")
+          failed = event.messageEntryId;
+      });
+      pi.on("agent_before_settle", (event) => {
+        if (event.outcome !== "error" || !resume) return undefined;
+        const omission = {
+          type: "context_edit" as const,
+          targetId: failed,
+          replacement: null,
+        };
+        return { continue: true, entries: [...event.entries, omission] };
+      });
+    },
+  ]);
+  faux.setResponses([
+    fauxAssistantMessage(launch(0.6)),
+    fauxAssistantMessage([], {
+      stopReason: "error",
+      errorMessage: "insufficient_quota",
+    }),
+    fauxAssistantMessage("Waiting for the job"),
+    fauxAssistantMessage("Job reviewed"),
+  ]);
+  await session.prompt("Check");
+  await expect
+    .poll(() => session.messages.filter((m) => m.role === "custom"), {
+      timeout: 2000,
+    })
+    .toHaveLength(1);
+  await delay(300);
+  expect(faux.state.callCount).toBe(calls);
+});
+
 it("does not wake another branch for an older job", async () => {
   const { session, faux, call } = await start();
   const root = session.sessionManager.appendCustomEntry("branch-root", {});

@@ -137,6 +137,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   );
   let timer: NodeJS.Timeout | undefined;
   let revision = 0;
+  /** The run failed. Another extension may still continue it, on another model for example. */
+  let interrupted = false;
   function close(id: number) {
     active.get(id)?.close();
     active.delete(id);
@@ -234,7 +236,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   }
   function beforeSettle(event: AgentBeforeSettleEvent) {
     if (event.outcome !== "completed") {
-      revision++;
+      interrupted = true;
       return;
     }
     reconcile();
@@ -327,11 +329,12 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     },
     start() {
       running = true;
+      interrupted = false;
     },
     beforeSettle,
     settled(aborted: boolean) {
       running = false;
-      if (aborted) revision++;
+      if (aborted || interrupted) revision++;
       summarize(failures.splice(0));
       // A completion can arrive during a later extension's before-settle handler.
       if (notices.size) timer ??= setTimeout(flush, 100);
