@@ -16,6 +16,7 @@ The commands below install the latest npm releases, not necessarily the code on 
 | [pi-hl-lsp](packages/pi-hl-lsp#readme)               | Navigate code and apply edits from configured language servers.    | `pi install npm:pi-hl-lsp`            |
 | [pi-hl-dap](packages/pi-hl-dap#readme)               | Configured Debug Adapter Protocol sessions for Pi.                 | `pi install npm:pi-hl-dap`            |
 | [pi-hl-background](packages/pi-hl-background#readme) | Runs long Bash commands in the background and reports completion.  | `pi install npm:pi-hl-background`     |
+| [pi-hl-fallback](packages/pi-hl-fallback#readme)     | Continues the task on your next model when one is unavailable.     | `pi install npm:pi-hl-fallback`       |
 | [@hugolopes45/pi-todo](packages/pi-todo#readme)      | Tracks unfinished work on the current session branch.              | `pi install npm:@hugolopes45/pi-todo` |
 | [@hugolopes45/pi-goal](packages/pi-goal#readme)      | Keeps Pi working until each deliverable has reported evidence.     | `pi install npm:@hugolopes45/pi-goal` |
 
