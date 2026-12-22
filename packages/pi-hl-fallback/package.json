@@ -1,0 +1,62 @@
+{
+  "name": "pi-hl-fallback",
+  "version": "0.1.0",
+  "description": "Continue a Pi task on the next configured model when one is out of quota, rate limited, overloaded, down, or rejects its credentials.",
+  "keywords": [
+    "fallback",
+    "pi-extension",
+    "pi-package"
+  ],
+  "homepage": "https://github.com/HugoLopes45/pi-extensions/tree/main/packages/pi-hl-fallback#readme",
+  "bugs": {
+    "url": "https://github.com/HugoLopes45/pi-extensions/issues"
+  },
+  "license": "MIT",
+  "author": "Hugo Lopes (https://github.com/HugoLopes45)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HugoLopes45/pi-extensions.git",
+    "directory": "packages/pi-hl-fallback"
+  },
+  "files": [
+    "extensions",
+    "src",
+    "CHANGELOG.md"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "check": "tsc --noEmit && vitest --run",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": {
+    "pi-hl-utils": "workspace:*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "bundledDependencies": [
+    "pi-hl-utils"
+  ],
+  "engines": {
+    "node": ">=22.19.0",
+    "pi": "1.10.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  }
+}
