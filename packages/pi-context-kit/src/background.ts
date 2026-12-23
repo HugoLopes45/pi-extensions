@@ -73,6 +73,20 @@ export class BackgroundHandoff {
     return this.#job?.epoch === epoch && !this.#job.settled;
   }
 
+  /** Waits for the current note. `signal` cancels it, so Escape never waits for the model. */
+  async finish(signal: AbortSignal | undefined): Promise<void> {
+    const job = this.#job;
+    if (!job) return;
+    const abort = () => job.controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await job.note;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
   /** The background note of this epoch, for the status line. */
   noteState(epoch: string | null): "writing" | "ready" | undefined {
     const job = this.#job;

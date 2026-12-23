@@ -1,6 +1,12 @@
 import { existsSync, renameSync } from "node:fs";
 
-import { type Api, getCurrentSystemMessage, type Message, type Model } from "@earendil-works/pi-ai";
+import {
+  type Api,
+  getCurrentSystemMessage,
+  type Message,
+  type Model,
+  modelsAreEqual,
+} from "@earendil-works/pi-ai";
 import {
   convertToLlm,
   type CompactionEntryDraft,
@@ -82,10 +88,12 @@ export default function contextKit(pi: ExtensionAPI): void {
     }
   });
   let reported = "";
-  /** The compaction epoch in which a threshold note failed, so it is not retried every turn. */
-  let failedEpoch: string | null | undefined;
+  /** The last failed threshold note, so it is retried after some change instead of at every turn. */
+  let failedNote: Failure | undefined;
   /** The same for Pi's summary at the extension's own threshold. */
-  let softFailedEpoch: string | null | undefined;
+  let failedSummary: Failure | undefined;
+  /** The model that writes the background note. The user can select another one meanwhile. */
+  let noteModel: Model<Api> | undefined;
 
   const paths = (ctx: ExtensionContext) =>
     settingsPaths(getAgentDir(), ctx.cwd, ctx.isProjectTrusted());
@@ -126,8 +134,19 @@ export default function contextKit(pi: ExtensionAPI): void {
     return level === "off" ? undefined : level;
   };
 
-  const compactionSettings = (model: Model<Api>) =>
-    SettingsManager.inMemory(pi.getSettings()).getCompactionSettings(model);
+  const piSettings = () => SettingsManager.inMemory(pi.getSettings());
+
+  const compactionSettings = (model: Model<Api>) => piSettings().getCompactionSettings(model);
+
+  /**
+   * Pi adds its timeout only to requests made through the agent. Without one, a WebSocket that goes
+   * silent never ends the request. As in Pi, 0 disables the timeout.
+   */
+  const requestTimeoutMs = () => {
+    const manager = piSettings();
+    const idleMs = manager.getHttpIdleTimeoutMs();
+    return manager.getProviderRetrySettings().timeoutMs ?? (idleMs === 0 ? 2_147_483_647 : idleMs);
+  };
 
   /** Pi compacts above this many tokens, using the same settings lookup as Pi. */
   const piThreshold = (model: Model<Api> | undefined): number => {
@@ -223,16 +242,18 @@ export default function contextKit(pi: ExtensionAPI): void {
         ctx.modelRegistry.streamSimple(model, context, {
           ...options,
           maxTokens: Math.min(model.maxTokens, availableTokens),
+          timeoutMs: requestTimeoutMs(),
         }),
       undefined,
       undefined,
       undefined,
       ctx.sessionManager.getSessionId(),
     );
+    if (!text.trim()) throw new Error("the summary is empty");
     const summary = handoffSummary(text, input.branch);
-    return fits(summary.summary, retained, limit, config.progressRatio)
-      ? { ...summary, firstKeptEntryId: keptEntryId, usage }
-      : undefined;
+    if (!fits(summary.summary, retained, limit, config.progressRatio))
+      throw new Error("the summary is too long");
+    return { ...summary, firstKeptEntryId: keptEntryId, usage };
   };
 
   /**
@@ -287,9 +308,11 @@ export default function contextKit(pi: ExtensionAPI): void {
       focus: input.focus,
       signal: input.signal,
       maxTokens: Math.min(input.model.maxTokens, availableTokens),
+      timeoutMs: requestTimeoutMs(),
     });
-    if (!note) return undefined;
-    return compaction(note, input.keptEntryId, retained);
+    const written = compaction(note, input.keptEntryId, retained);
+    if (!written) throw new Error("the note is too long");
+    return written;
   };
 
   /** Starts a background note shortly before the threshold, so compaction need not wait for one. */
@@ -300,14 +323,14 @@ export default function contextKit(pi: ExtensionAPI): void {
     messages: () => Message[],
   ) => {
     const { ctx, config, model, limit, result } = turn;
-    if (!config.background || !keptEntryId) return;
+    if (!config.background || !keptEntryId || resting(failedNote, turn)) return;
     if (result.tokens <= limit - speculationLead(limit)) return;
     if (result.tokens > limit) return;
     const budget = Math.floor(limit * config.progressRatio - keptTokens(turn.entries, keptEntryId));
     if (budget <= 0) return;
     const context = messages();
     const maxTokens = Math.min(model.maxTokens, budget);
-    background.start(
+    const started = background.start(
       turn.current,
       leafId,
       (signal) =>
@@ -319,9 +342,37 @@ export default function contextKit(pi: ExtensionAPI): void {
           reasoning: reasoning(),
           signal,
           maxTokens,
+          timeoutMs: requestTimeoutMs(),
         }),
-      (error) => warn(ctx, error, "A new note is written at compaction."),
+      (error) => {
+        try {
+          warn(ctx, error, "A new note or the next method is used instead.");
+        } catch {
+          // As for the status line, a session that its host disposed has no user left to warn.
+        }
+      },
     );
+    if (started) noteModel = model;
+  };
+
+  /** Pi compares its limit with the context without the planned edits, which are not saved yet. */
+  const atPiLimit = ({ tokens, model }: Turn) => tokens >= piThreshold(model);
+
+  /** Whether the context, without the planned edits, is too large to go on without the note. */
+  const outran = (turn: Turn) =>
+    turn.tokens >= turn.limit + speculationLead(turn.limit) || atPiLimit(turn);
+
+  /** Pauses the agent for the note in progress. A failure counts for the model that wrote the note. */
+  const awaitNote = async (turn: Turn) => {
+    const { ctx, current, model } = turn;
+    await background.finish(ctx.signal);
+    if (ctx.signal?.aborted || background.noteState(current) === "ready") return;
+    failedNote = nextFailure(failedNote, {
+      ...turn,
+      model: noteModel ?? model,
+    });
+    // Only one job runs per compaction, so the failed one must not block the next.
+    background.cancel();
   };
 
   /** `"waiting"` means a background note is still being written for this threshold. */
@@ -332,10 +383,16 @@ export default function contextKit(pi: ExtensionAPI): void {
     const messages = () => convertToLlm(projectedMessages(applyEdits(turn.entries, result.edits)));
     const recent = recentStart(ctx, compactionSettings(model).keepRecentTokens);
     speculate(turn, leafId, recent, messages);
-    if (result.tokens <= limit || !recent || failedEpoch === current) return undefined;
-    const writing = background.writing(current);
-    if (writing && result.tokens < piThreshold(model)) return "waiting" as const;
-    return tryHandoff(turn, recent, !writing);
+    if (result.tokens <= limit || !recent) return undefined;
+    if (background.writing(current)) {
+      if (!outran(turn)) return "waiting" as const;
+      await awaitNote(turn);
+      if (ctx.signal?.aborted) return undefined;
+    }
+    // After a failure, only a note that is already written can be used until the context changes.
+    const rest = resting(failedNote, turn);
+    if (rest && background.noteState(current) !== "ready") return undefined;
+    return tryHandoff(turn, recent, !rest);
   };
 
   const tryHandoff = async (turn: Turn, keptEntryId: string, allowFresh: boolean) => {
@@ -355,24 +412,25 @@ export default function contextKit(pi: ExtensionAPI): void {
         signal,
         cancelBackground: () => background.cancel(),
       });
-      if (compaction) {
-        background.cancel();
-        return compacted(turn.result, compaction);
-      }
+      if (!compaction) return undefined;
+      background.cancel();
+      return compacted(turn.result, compaction);
     } catch (error) {
-      if (!signal.aborted) warn(ctx, error, "The next methods of the strategy are tried.");
+      // Escape is the user's choice, not a failure, so the next turn may try again.
+      if (signal.aborted) return undefined;
+      warn(ctx, error, "The next methods of the strategy are tried.");
+      failedNote = nextFailure(failedNote, turn);
+      return undefined;
     }
-    failedEpoch = current;
-    return undefined;
   };
 
   const softAtTurn = async (turn: Turn) => {
-    const { ctx, model, limit, current, result } = turn;
+    const { ctx, model, limit, result } = turn;
     const due =
       result.tokens > limit &&
       limit < piThreshold(model) &&
       turn.config.methodOrder.includes("soft") &&
-      softFailedEpoch !== current;
+      !resting(failedSummary, turn);
     if (!due) return undefined;
     try {
       const compaction = await soft({
@@ -383,13 +441,38 @@ export default function contextKit(pi: ExtensionAPI): void {
         entries: applyEdits(turn.entries, result.edits),
         limit,
       });
-      if (compaction) return compacted(result, compaction);
+      return compaction && compacted(result, compaction);
     } catch (error) {
-      if (!ctx.signal?.aborted)
-        warn(ctx, error, "Pi compacts at its own threshold.", "Pi's summary");
+      if (ctx.signal?.aborted) return undefined;
+      warn(ctx, error, "It is tried again after the context changes enough.", "Pi's summary");
+      failedSummary = nextFailure(failedSummary, turn);
+      return undefined;
     }
-    softFailedEpoch = current;
-    return undefined;
+  };
+
+  /** At Pi's own limit, a sufficient shake replaces the pause for a late note: it takes no time. */
+  const shakeInsteadOfPause = (turn: Turn): Turn | undefined => {
+    // Without a pause there is nothing to replace, so the note goes on.
+    if (turn.result.tokens <= turn.limit || !atPiLimit(turn)) return undefined;
+    if (!turn.shakeLater || !background.writing(turn.current)) return undefined;
+    const result = turn.shakeLater();
+    if (result.tokens > turn.limit) return undefined;
+    background.cancel();
+    return { ...turn, result };
+  };
+
+  /** Tries the methods in order at Pi's threshold, before its native hook can compact. */
+  const runMethods = async (turn: Turn) => {
+    const shaken = shakeInsteadOfPause(turn);
+    if (shaken) return persist(shaken);
+    const handed = before(turn.config.methodOrder, "handoff", "soft")
+      ? await handoffAtTurn(turn)
+      : undefined;
+    if (handed === "waiting") return persist(turn);
+    // Escape during the wait also ends the turn, so no other method runs.
+    if (handed || turn.ctx.signal?.aborted) return handed;
+    if (turn.shakeLater && turn.result.tokens > turn.limit) turn.result = turn.shakeLater();
+    return (await softAtTurn(turn)) ?? persist(turn);
   };
 
   const maintainTurn = async (
@@ -417,6 +500,7 @@ export default function contextKit(pi: ExtensionAPI): void {
         threshold: limit,
       });
     const shakeFirst = before(methods, "shake", "handoff");
+    const shakeLater = !shakeFirst && before(methods, "shake", "soft");
     const turn: Turn = {
       ctx,
       config,
@@ -425,16 +509,13 @@ export default function contextKit(pi: ExtensionAPI): void {
       entries,
       branch,
       current,
+      tokens,
       result: plan(shakeFirst),
+      shakeLater: shakeLater ? () => plan(true) : undefined,
     };
-
-    // Try ordered strategies at Pi's threshold before its native hook can compact.
-    const handed = before(methods, "handoff", "soft") ? await handoffAtTurn(turn) : undefined;
-    if (handed === "waiting") return persist(turn);
-    if (handed) return handed;
-    if (turn.result.tokens > limit && !shakeFirst && before(methods, "shake", "soft"))
-      turn.result = plan(true);
-    return (await softAtTurn(turn)) ?? persist(turn);
+    failedNote = afterChange(failedNote, turn);
+    failedSummary = afterChange(failedSummary, turn);
+    return runMethods(turn);
   };
 
   pi.on("turn_end", async (event, ctx) => {
@@ -459,6 +540,7 @@ export default function contextKit(pi: ExtensionAPI): void {
     ctx: ExtensionContext,
     model: Model<Api>,
     config: ContextKitConfig,
+    failed: boolean,
   ) => {
     const { preparation, branchEntries, customInstructions } = event;
     const current = epoch(branchEntries);
@@ -474,7 +556,7 @@ export default function contextKit(pi: ExtensionAPI): void {
       keptEntryId: preparation.firstKeptEntryId,
       limit: Math.min(threshold(model, config), model.contextWindow),
       // The live context no longer fits the model after an overflow.
-      allowFresh: event.reason !== "overflow" && !writing,
+      allowFresh: event.reason !== "overflow" && !writing && !failed,
       entries: ctx.sessionManager.buildSessionProjection().entries,
       focus: customInstructions,
       signal: event.signal,
@@ -490,11 +572,14 @@ export default function contextKit(pi: ExtensionAPI): void {
   pi.on("session_before_compact", async (event, ctx) => {
     const model: Model<Api> | undefined = ctx.model;
     const config = settings(ctx);
+    // After Escape, Pi still checks its limit, with a new signal that the same Escape cannot abort.
+    if (config.enabled && event.reason === "threshold" && ctx.signal?.aborted)
+      return { cancel: true };
     if (!model || !handoffEnabled(config)) return undefined;
-    const failed = failedEpoch === epoch(event.branchEntries);
-    if (event.reason === "threshold" && failed) return undefined;
+    const current = epoch(event.branchEntries);
+    const failed = event.reason === "threshold" && applies(failedNote, current, model);
     try {
-      return await handoffBeforeCompact(event, ctx, model, config);
+      return await handoffBeforeCompact(event, ctx, model, config, failed);
     } catch (error) {
       if (!event.signal.aborted) warn(ctx, error, "Pi's summary is used instead.");
       return undefined;
@@ -695,6 +780,45 @@ function incompleteTurn(event: TurnEndEvent): boolean {
   );
 }
 
+/** A failed request, and the context change to wait for before the next one. */
+interface Failure {
+  epoch: string | null;
+  model: Model<Api>;
+  /** The context size at the failure, without the planned edits, or undefined once it has changed enough. */
+  tokens: number | undefined;
+  wait: number;
+}
+
+/** A failure counts only for its own model, and only until the next compaction. */
+function applies(
+  failure: Failure | undefined,
+  current: string | null,
+  model: Model<Api>,
+): failure is Failure {
+  return failure?.epoch === current && modelsAreEqual(failure.model, model);
+}
+
+/**
+ * Each failure in a row doubles the wait, so a long outage costs few requests. The wait stops at four
+ * times the first one, which also bounds the growth between the end of an outage and the next attempt.
+ */
+function nextFailure(last: Failure | undefined, { current, model, tokens, limit }: Turn): Failure {
+  const first = speculationLead(limit);
+  const wait = applies(last, current, model) ? Math.min(last.wait * 2, first * 4) : first;
+  return { epoch: current, model, tokens, wait };
+}
+
+/** Ends a wait for good, so it does not start again when the context returns to its earlier size. */
+function afterChange(failure: Failure | undefined, { tokens }: Turn): Failure | undefined {
+  if (failure?.tokens === undefined) return failure;
+  const change = Math.abs(tokens - failure.tokens);
+  return change < failure.wait ? failure : { ...failure, tokens: undefined };
+}
+
+function resting(failure: Failure | undefined, { current, model }: Turn): boolean {
+  return applies(failure, current, model) && failure.tokens !== undefined;
+}
+
 /** One turn boundary's inputs and its current maintenance plan. */
 interface Turn {
   ctx: ExtensionContext;
@@ -704,7 +828,11 @@ interface Turn {
   entries: ProjectedSessionEntry[];
   branch: SessionEntry[];
   current: string | null;
+  /** Pi's current context estimate, without the planned edits. */
+  tokens: number;
   result: MaintenancePlan;
+  /** Plans the edits again with `shake`, when that method comes after `handoff`. */
+  shakeLater: (() => MaintenancePlan) | undefined;
 }
 
 // Without compaction, edits that leave the context above the threshold break the cache again next turn.

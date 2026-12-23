@@ -40,6 +40,12 @@ describe("handoffNote", () => {
     ).toThrow(/truncated|length/i);
   });
 
+  it("rejects the partial text of a cancelled request", () => {
+    expect(() =>
+      handoffNote(fauxAssistantMessage("partial note", { stopReason: "aborted" })),
+    ).toThrow(/aborted/);
+  });
+
   it("returns nothing for an empty reply and throws for a failed one", () => {
     expect(handoffNote(fauxAssistantMessage(" "))).toBeUndefined();
     expect(() =>

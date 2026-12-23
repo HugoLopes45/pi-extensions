@@ -144,7 +144,7 @@ It does this only when the newer read covers all of the old read. If the newer r
 
 ### 2. A handoff note is prepared in advance
 
-Before the context reaches the threshold, the session model writes a handoff note in the background. Your work does not stop. The note starts one eighth of the threshold early, with a maximum of 32,000 tokens. With a threshold of 150,000 tokens, it starts at approximately 131,250 tokens.
+Before the context reaches the threshold, the session model writes a handoff note in the background. Your work continues while the note is written. The note starts one eighth of the threshold early, with a maximum of 32,000 tokens. With a threshold of 150,000 tokens, it starts at approximately 131,250 tokens.
 
 The note uses the same sections as Pi's summary. It also lists the files that were read and changed.
 
@@ -167,7 +167,15 @@ If pruning is not sufficient, pi-context-kit tries the methods of the [strategy]
 | `shake`   | Replaces large old code blocks, XML blocks, and images with a short notice. Your messages are never shaken. | No              |
 | `soft`    | Replaces the old conversation with Pi's summary. The newest messages stay. Stops here.                      | Yes             |
 
-Your work continues during these steps. pi-context-kit never stops a running task to compact.
+pi-context-kit never cancels a running task to compact, but the task can wait between two turns. The wait can also follow the final answer. It occurs in these cases:
+
+- **The note is late.** The task first continues above the threshold while the note is written. It waits when the context passes the threshold by one eighth (maximum 32,000 tokens), or reaches Pi's own limit if that comes first. With a threshold of 150,000 tokens, this is approximately 168,750 tokens. At Pi's own limit, `shake` replaces the wait if it is sufficient.
+- **No usable note is ready.** One large turn can pass the threshold before a background note starts, and `"background": false` never starts one. The background note can also fail before the task waits for it, or be too long. `handoff` then writes a new note at once, unless a recent failure still delays the next note. A finished background note that no longer fits shows no warning.
+- **`soft` writes a summary.**
+
+Each wait lasts as long as its model request. These requests have the same timeout as the requests of the task: `retry.provider.timeoutMs`, or `httpIdleTimeoutMs` (default 5 minutes) if you did not set it. If the provider stops answering, the request fails after this timeout, and the next method starts. Some providers do not apply this timeout, or apply it a second time when they change the connection type.
+
+During such a wait, press Escape to cancel the wait and stop the task. If the provider does not support cancellation, the wait continues until its request ends, as with any other request in Pi. No other method starts, also at Pi's own limit. Escape does not count as a failure, so the next turn above the threshold can write a new note. While Pi shows its own compaction, Escape cancels only that compaction, and the task continues.
 
 Failed and truncated responses remain under Pi's recovery control. Aborted turns do not start background notes or commit maintenance edits. Disabling cleanup cancels pending notes at the next turn boundary.
 
@@ -339,11 +347,11 @@ pi-context-kit has no setting per model. To start earlier for one model only, ma
 
 ## Limits
 
-- **Pi still has its own limit.** Pi compacts when the context reaches the context window minus `compaction.reserveTokens` (default 16,384). pi-context-kit can only start earlier, not later. You set Pi's limit with `compaction.reserveTokens` and `compaction.modelOverrides`.
-- **A threshold is not a guarantee.** At the threshold, pi-context-kit tries to make the context smaller. If one tool output is very large, or the summary request fails, the methods can fail. Then Pi compacts at its own limit.
+- **Pi still has its own limit.** Pi compacts when the context reaches the context window minus `compaction.reserveTokens` (default 16,384). pi-context-kit can only start earlier, not later. You set Pi's limit with `compaction.reserveTokens` and `compaction.modelOverrides`. With a virtual model, pi-context-kit uses the context window declared on that model. If the routed model has a smaller window, Pi can compact first.
+- **A threshold is not a guarantee.** At the threshold, pi-context-kit tries to make the context smaller. If one tool output is very large, no summary can fit yet, so pi-context-kit checks again at the next turn. If the summary request fails, pi-context-kit tries again after the context changes enough. If no attempt succeeds, Pi compacts at its own limit.
 - **Token counts are estimates.** pi-context-kit uses Pi's estimates. The real count of the provider can be different.
 - **If Pi's compaction is off** (`compaction.enabled: false`), pi-context-kit changes the context only when you run `/compact`. Then it writes a handoff note, as with compaction on. `threshold` is ignored, because pi-context-kit edits the context automatically only at a threshold.
-- **Manual compaction and errors.** When you type `/compact`, when the context is too large for the model, or when Pi compacts before a turn, `shake` cannot run. pi-context-kit uses a ready handoff note, or Pi's summary.
+- **Manual compaction and errors.** When you type `/compact`, when the context is too large for the model, or when Pi compacts before a turn, `shake` cannot run. pi-context-kit uses a ready handoff note, writes a new one, or leaves the summary to Pi. After a context overflow error, it never writes a new note.
 - **The method order stops at `soft`.** The methods after `soft` do not run.
 - **Summary requests skip session hooks.** Handoff notes and early summaries go to the model directly, as Pi's own compaction summaries do. The `context` and `before_provider_request` hooks of other extensions do not change these requests. If an extension removes sensitive text with these hooks, that text can still reach the model in a summary request.
 - **Subagents** read the same settings files. They show no warnings and no status, because they have no screen.
@@ -356,20 +364,20 @@ pi-context-kit has no setting per model. To start earlier for one model only, ma
 
 **`pi-context-kit moved its settings into Pi's settings.json`**: an earlier version kept the settings in its own files. pi-context-kit moved them once, and renamed each file to `context-kit.json.migrated`. You can delete the `.migrated` files and the `contextKit` block of Pi's `settings.json`.
 
-**`pi-context-kit: handoff note failed`**: the summary request failed. pi-context-kit uses the next method or Pi's summary, so your session continues. Check the model and your provider limits.
+**`pi-context-kit: handoff note failed`**: the summary request failed, or the note was empty or too long. pi-context-kit uses the next method or Pi's summary, so your session continues. The warning can appear again, because pi-context-kit tries again after the context changes enough. Check the model and your provider limits.
 
 **The panel cannot save a value**: the panel shows the error under the list, and a command shows it after `pi-context-kit:`. Check that you can write the settings file, then select the value again.
 
 ## FAQ
 
 **Does it slow down my work?**
-Usually not. The handoff note is written in the background, and pruning and shaking do not use the model. If no note is ready at the threshold, pi-context-kit can postpone the handoff until the note in progress is ready. It can also write a new note, which adds one model request.
+Usually not. The handoff note is written in the background, and pruning and shaking do not use the model. If no note is ready at the threshold, pi-context-kit can postpone the handoff until the note in progress is ready. It can also write a new note, which adds one model request. Your work waits if the note is too late, or if a new note is necessary. See [Other methods, in order](#4-other-methods-in-order).
 
 **Does it cost more?**
-A handoff note is one extra model request. It uses the same model, thinking level, and tool choice as your session. With Anthropic, this lets the provider reuse the cached conversation. Caching is not guaranteed.
+A handoff note is one extra model request. It uses the same model and thinking level as your session. With Anthropic, this lets the provider reuse the cached conversation. Caching is not guaranteed.
 
 **What happens if the handoff note fails?**
-Pi shows a warning that starts with `pi-context-kit: handoff note failed`. Then pi-context-kit uses the next method, or Pi's summary. After a failed note at the threshold, pi-context-kit does not try a new note at the threshold again before the next compaction.
+Pi shows a warning that starts with `pi-context-kit: handoff note failed`. Then pi-context-kit uses the next method, or Pi's summary. After a failed note at the threshold, pi-context-kit waits until the context changes by one eighth of the threshold (maximum 32,000 tokens), then tries again. A background note that fails before the task waits for it starts no such wait: the next turn above the threshold writes a new note. The wait applies only to the model that failed, so another model can try at once. Only the last failure is remembered: if the other model also fails, the first one can try again at once. Each new failure doubles this wait, up to four times the first one. With a threshold of 150,000 tokens, the waits are 18,750, 37,500, and then 75,000 tokens. If Pi starts its own compaction at its limit, it does not request a new handoff note after such a failure, even if the wait is over.
 
 **Can I give a focus to a summary?**
 Yes. Type `/compact` and the focus, for example `/compact keep the database migration details`. If enough space is available, pi-context-kit writes a new note with this focus. If not, Pi writes its summary.

@@ -1,41 +1,24 @@
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   fauxAssistantMessage,
-  fauxProvider,
   type FauxResponseStep,
   fauxToolCall,
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import {
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionFactory,
   type ExtensionUIContext,
   initTheme,
-  ModelRuntime,
-  SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { createMenuTui, keys, menuDriver } from "pi-hl-utils/testing/menu-ui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import contextKitExtension from "../extensions/index.ts";
-
-const sessions: { dispose(): void }[] = [];
+import { startSession } from "./session.ts";
 
 afterEach(() => {
-  for (const session of sessions.splice(0)) session.dispose();
-  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -48,83 +31,24 @@ function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
-async function start(
+function start(
   responses: FauxResponseStep[],
-  contextWindow = 200_000,
-  compactionEnabled = true,
+  contextWindow?: number,
+  compactionEnabled?: boolean,
   contextKit?: unknown,
-  keepRecentTokens = 1_000,
+  keepRecentTokens?: number,
   legacyContextKit?: unknown,
   before?: ExtensionFactory,
 ) {
-  const agentDir = mkdtempSync(join(tmpdir(), "pi-context-kit-agent-"));
-  const cwd = mkdtempSync(join(tmpdir(), "pi-context-kit-cwd-"));
-  writeFileSync(join(cwd, "a.ts"), "export const a = 1;\n".repeat(200));
-  writeFileSync(join(cwd, "b.ts"), "export const b = 2;\n".repeat(1_000));
-  // The extension finds its settings file through Pi's agent directory.
-  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
-  const agentSettings = {
-    ...(contextKit === undefined ? {} : { "context-kit": contextKit }),
-    // The 0.3 block, which the extension imports once.
-    ...(legacyContextKit === undefined ? {} : { contextKit: legacyContextKit }),
-  };
-  if (Object.keys(agentSettings).length > 0)
-    writeFileSync(join(agentDir, "settings.json"), JSON.stringify(agentSettings));
-  const faux = fauxProvider({
-    models: [{ id: "faux-1", contextWindow, maxTokens: 4_096, reasoning: true }],
+  return startSession({
+    responses,
+    contextWindow,
+    compactionEnabled,
+    contextKit,
+    keepRecentTokens,
+    legacyContextKit,
+    before,
   });
-  faux.setResponses(responses);
-  const settings = {
-    retry: { enabled: false },
-    compaction: {
-      enabled: compactionEnabled,
-      reserveTokens: 1_000,
-      keepRecentTokens,
-    },
-  };
-  const settingsManager = SettingsManager.inMemory(settings);
-  const modelRuntime = await ModelRuntime.create({
-    authPath: join(agentDir, "auth.json"),
-    modelsPath: join(agentDir, "models.json"),
-  });
-  // Pi 1.0 faux usage counts a session's first prompt as input and cache write; without the cache every version reports the same tokens.
-  modelRuntime.registerNativeProvider({
-    ...faux.provider,
-    streamSimple: (model, context, options) =>
-      faux.provider.streamSimple(model, context, {
-        ...options,
-        cacheRetention: "none",
-      }),
-  });
-  const resourceLoader = new DefaultResourceLoader({
-    cwd,
-    agentDir,
-    settingsManager,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    additionalExtensionPaths: before
-      ? []
-      : [resolve(import.meta.dirname, "../extensions/index.ts")],
-    extensionFactories: before ? [before, contextKitExtension] : [],
-  });
-  await resourceLoader.reload();
-  expect(resourceLoader.getExtensions().errors).toEqual([]);
-  const { session } = await createAgentSession({
-    cwd,
-    agentDir,
-    model: faux.getModel(),
-    thinkingLevel: "high",
-    modelRuntime,
-    resourceLoader,
-    settingsManager,
-    sessionManager: SessionManager.inMemory(cwd),
-    tools: ["read", "edit", "recall"],
-  });
-  sessions.push(session);
-  return { session, faux, cwd, agentDir };
 }
 
 describe("pi-context-kit inside Pi", () => {
@@ -1911,43 +1835,43 @@ describe("pi-context-kit inside Pi", () => {
     expect(JSON.stringify(session.messages.at(-1))).toContain("done");
   });
 
-  it("does not retry notes that cannot fit the retained context", async () => {
-    const main = [
-      fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
-      fauxAssistantMessage(fauxToolCall("read", { path: "a.ts" })),
-      fauxAssistantMessage("done"),
-    ];
-    let notes = 0;
-    const reply: FauxResponseStep = (context) => {
-      if (JSON.stringify(context.messages.at(-1)).includes("handoff note")) {
-        notes++;
-        return fauxAssistantMessage("", {
-          stopReason: "error",
-          errorMessage: "note failed",
-        });
-      }
-      const next = main.shift();
-      if (!next) throw new Error("unexpected request");
-      return next;
-    };
-    const { session } = await start(
-      Array.from({ length: 5 }, () => reply),
-      200_000,
-      true,
-      {
-        threshold: 4_000,
-        background: false,
-        progressRatio: 1,
-      },
-    );
-    await session.prompt("Read b.ts then a.ts");
+  it.each([
+    [1_000, 0],
+    [4_000, 1],
+  ])(
+    "requests a note at a %i-token threshold only when one can fit",
+    async (threshold, expected) => {
+      const main = [
+        fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
+        fauxAssistantMessage(fauxToolCall("read", { path: "a.ts" })),
+        fauxAssistantMessage("done"),
+      ];
+      let notes = 0;
+      const reply: FauxResponseStep = (context) => {
+        if (JSON.stringify(context.messages.at(-1)).includes("handoff note")) {
+          notes++;
+          return fauxAssistantMessage("## Goal\nFitting note");
+        }
+        const next = main.shift();
+        if (!next) throw new Error("unexpected request");
+        return next;
+      };
+      const { session } = await start(
+        Array.from({ length: 5 }, () => reply),
+        200_000,
+        true,
+        { threshold, background: false, progressRatio: 1 },
+      );
+      await session.prompt("Read b.ts then a.ts");
 
-    expect(notes).toBe(0);
-    expect(session.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(
-      false,
-    );
-    expect(JSON.stringify(session.messages.at(-1))).toContain("done");
-  });
+      // The kept b.ts fills both thresholds at the first turn. The smaller a.ts leaves room only below 4,000 tokens.
+      expect(notes).toBe(expected);
+      expect(
+        session.sessionManager.getBranch().filter((entry) => entry.type === "compaction"),
+      ).toHaveLength(expected);
+      expect(JSON.stringify(session.messages.at(-1))).toContain("done");
+    },
+  );
 
   it.each([19_000, 200_000])(
     "shakes after a failed handoff with a %i-token context window",

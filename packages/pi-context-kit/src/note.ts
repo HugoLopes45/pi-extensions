@@ -15,10 +15,11 @@ export interface NoteRequest {
   focus?: string | undefined;
   signal: AbortSignal;
   maxTokens: number;
+  timeoutMs: number;
 }
 
-/** Sends the turn's tool_choice too: Anthropic drops the cached messages when it differs. */
-export async function requestNote(request: NoteRequest): Promise<Note | undefined> {
+/** Sends no tool choice, like the agent: Anthropic drops the cached messages when it differs. */
+export async function requestNote(request: NoteRequest): Promise<Note> {
   const context = handoffContext(request.messages, request.focus);
   const response = await request.registry
     .streamSimple(request.model, context, {
@@ -26,8 +27,10 @@ export async function requestNote(request: NoteRequest): Promise<Note | undefine
       maxTokens: request.maxTokens,
       signal: request.signal,
       sessionId: request.sessionId,
+      timeoutMs: request.timeoutMs,
     })
     .result();
   const note = handoffNote(response);
-  return note === undefined ? undefined : { note, usage: response.usage };
+  if (note === undefined) throw new Error("the note is empty");
+  return { note, usage: response.usage };
 }
