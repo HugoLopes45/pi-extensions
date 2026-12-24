@@ -203,7 +203,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     });
   }
   function reconcile() {
-    // File watchers can coalesce completions. Recheck at delivery, never on a polling loop.
+    // A completion can still be waiting for its event or its next recheck. Include it in this delivery.
     for (const job of active.values()) job.check();
     clearTimeout(timer);
     timer = undefined;

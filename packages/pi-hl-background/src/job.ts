@@ -135,14 +135,19 @@ export function observe(
     if (!file || file === "result" || file === "lost") changed();
   });
   events.on("error", failed);
+  // macOS can also drop events when several watchers run at once. A lost one only delays by a second.
+  const recheck = setInterval(changed, 1000);
+  recheck.unref();
   try {
     const output = watch(join(dir, "output"), { persistent: false }, changed);
     output.on("error", failed);
     return () => {
+      clearInterval(recheck);
       events.close();
       output.close();
     };
   } catch (error) {
+    clearInterval(recheck);
     events.close();
     throw error;
   }

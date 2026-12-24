@@ -237,6 +237,26 @@ it("keeps a standalone Node caller alive only until foreground completion", () =
   expect(output).toBe("0");
 });
 
+it("ends a foreground command whose completion event never arrives, leaving no timer", () => {
+  const output = standalone(`
+    await import("./test/silent-watch.mjs");
+    const timers = new Set();
+    const { setInterval, clearInterval } = globalThis;
+    globalThis.setInterval = (...args) => {
+      const timer = setInterval(...args);
+      timers.add(timer);
+      return timer;
+    };
+    globalThis.clearInterval = (timer) => {
+      timers.delete(timer);
+      clearInterval(timer);
+    };
+    setTimeout(() => writeFileSync(join(dir, "result"), "0"), 100).unref();
+    console.log(await run(), timers.size);
+  `);
+  expect(output).toBe("0 0");
+});
+
 it("releases the directory watcher and file if the log disappears after open", () => {
   const output = standalone(`
     const open = fs.openSync;
@@ -444,6 +464,15 @@ it("stops a selected job and rejects unknown ids", async () => {
   await expect.poll(() => call("background", { id: 1 }), { timeout: 1500 }).toContain("stopped");
 });
 
+function gone(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
+}
+
 function publishResult(dir: string, value: string) {
   writeFileSync(resolve(dir, "pending"), value);
   renameSync(resolve(dir, "pending"), resolve(dir, "result"));
@@ -478,6 +507,59 @@ it("recovers an immediate append without a manual refresh and delivers the resul
   expect(notices).toHaveLength(1);
   expect(widget(80)).toEqual([]);
 });
+
+it("reports a background completion whose event never arrives, leaving no timer", async () => {
+  const { dropped, restore } = await import("./silent-watch.mjs");
+  onTestFinished(restore);
+  const started = vi.spyOn(globalThis, "setInterval");
+  const cleared = vi.spyOn(globalThis, "clearInterval");
+  onTestFinished(() => {
+    started.mockRestore();
+    cleared.mockRestore();
+  });
+  const { manager, dirs } = savedJobs(2);
+  const [ended, open] = dirs;
+  if (!ended || !open) throw new Error("Missing job");
+  let tickers = 0;
+  const { session, notices, widget, close } = await start(30, manager, 16, () => tickers++);
+  // Past the single check that follows the start of monitoring.
+  await delay(300);
+  // Prove the monitor's own watchers are silenced. Write again until one event is dropped, since macOS can lose some.
+  await expect
+    .poll(() => {
+      appendFileSync(resolve(ended, "output"), "x");
+      return dropped();
+    })
+    .toBeGreaterThan(0);
+  publishResult(ended, "7");
+  await expect.poll(() => notices, { timeout: 2500 }).toHaveLength(1);
+  expect(notices[0]).toContain("#1: exit 7");
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+  expect(widget(80).join(" ")).toContain("1 running");
+  await close();
+  const everySecond = started.mock.results.filter((_, i) => started.mock.calls[i]?.[1] === 1000);
+  // One recheck per job, besides the ticker each widget starts.
+  expect(everySecond.length - tickers).toBe(2);
+  const closed = new Set<unknown>(cleared.mock.calls.map(([timer]) => timer));
+  expect(everySecond.filter(({ value }) => !closed.has(value))).toEqual([]);
+});
+
+it(
+  "stops a job whose stop event never reaches the worker, then lets the worker exit",
+  { timeout: 10000 },
+  async () => {
+    vi.stubEnv("NODE_OPTIONS", "--import=" + new URL("./silent-watch.mjs", import.meta.url).href);
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const { call, close } = await start();
+    const pid = Number(await call("bash", { command: "echo $PPID" }));
+    expect(pid).toBeGreaterThan(1);
+    await call("bash", { command: "sleep 20", background: true });
+    await call("background", { id: 1, stop: true });
+    await expect.poll(() => call("background", { id: 1 }), { timeout: 2500 }).toContain("stopped");
+    await close();
+    await expect.poll(() => gone(pid), { timeout: 3000 }).toBe(true);
+  },
+);
 
 it("keeps a silent job and the newest job identifiable in a short terminal", async () => {
   const { manager, dirs } = savedJobs(3);
@@ -1084,19 +1166,7 @@ it("releases a lost worker's slot when resuming without an exit record", async (
   const file = manager.getSessionFile();
   if (!file) throw new Error("Missing session file");
   await first.close();
-  await expect
-    .poll(
-      () => {
-        try {
-          process.kill(pid, 0);
-          return false;
-        } catch (error) {
-          return errorCode(error) === "ESRCH";
-        }
-      },
-      { timeout: 3000 },
-    )
-    .toBe(true);
+  await expect.poll(() => gone(pid), { timeout: 3000 }).toBe(true);
   // Recreate the on-disk state after a crash with no Pi process to record the loss.
   renameSync(resolve(entry.data, "result"), resolve(entry.data, "pending"));
   const next = await start(30, SessionManager.open(file, dir), 1);

@@ -25,6 +25,8 @@ async function run({ dir, command, cwd, options, shellPath }) {
     if (existsSync(join(dir, "stop"))) abort.abort();
   };
   const watcher = watch(dir, check);
+  // The stop event can be lost too, see observe() in job.ts.
+  const recheck = setInterval(check, 1000);
   let remaining = 16 * 1024 * 1024;
   let tail = Buffer.alloc(0);
   let result;
@@ -51,6 +53,7 @@ async function run({ dir, command, cwd, options, shellPath }) {
       result = "125";
     }
   } finally {
+    clearInterval(recheck);
     watcher.close();
   }
   if (tail.length)
