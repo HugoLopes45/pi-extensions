@@ -2,6 +2,12 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 1.0.1
+
+### Patch Changes
+
+- Automatic compaction recovers after a failed or late handoff note: pi-context-kit tries again after the context changes enough, and the agent waits for a late note instead of growing the context up to Pi's own limit. pi-context-kit no longer saves an empty summary when it compacts early.
+
 ## 1.0.0
 
 ### Major Changes
