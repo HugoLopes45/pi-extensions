@@ -70,6 +70,28 @@ describe("BackgroundHandoff", () => {
     expect(settled).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels the note when the wait starts with a signal that is already aborted", async () => {
+    const background = new BackgroundHandoff();
+    let jobSignal: AbortSignal | undefined;
+    background.start(
+      null,
+      "leaf",
+      (signal) => {
+        jobSignal = signal;
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => resolve(undefined), {
+            once: true,
+          }),
+        );
+      },
+      () => {},
+    );
+    const finished = background.finish(AbortSignal.abort());
+    expect(jobSignal?.aborted).toBe(true);
+    await finished;
+    expect(background.writing(null)).toBe(false);
+  });
+
   it("ignores a job from another epoch or branch", async () => {
     const t = new Transcript();
     const background = new BackgroundHandoff();
