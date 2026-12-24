@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+### Patch Changes
+
+- Still wake the agent when a job ends after a failed response that another extension continued, for example on another model.
+
 ## 1.1.0
 
 ### Minor Changes
