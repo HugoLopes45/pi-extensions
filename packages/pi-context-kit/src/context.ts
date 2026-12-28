@@ -1,6 +1,7 @@
 import type { ImageContent, TextContent, ThinkingContent, ToolCall } from "@earendil-works/pi-ai";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
+  calculateContextTokens,
   type ContextEditableContent,
   type ContextEditEntryDraft,
   estimateTokens,
@@ -44,6 +45,31 @@ export function contextTokens(messages: readonly AgentMessage[]): number {
     if (message.role !== "system") tokens += estimateTokens(message);
   }
   return tokens;
+}
+
+/**
+ * The output that the model's window leaves for a request with these messages. It equals the result of
+ * pi-ai's `clampMaxTokensToContext`, which extensions cannot import, up to 32,768 tokens: the last
+ * usage that still describes the context, then 3.5 characters per token instead of Pi's 4, and a
+ * margin of 4,096. Above that, pi-ai can use a larger margin and allow less, but never less than
+ * 32,768, so the decision to skip a request is the same.
+ */
+export function windowRoom(contextWindow: number, messages: readonly AgentMessage[]): number {
+  if (contextWindow <= 0) return Number.POSITIVE_INFINITY;
+  let input = 0;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const message of messages) {
+    const used =
+      message.role === "assistant" &&
+      message.timestamp >= latest &&
+      message.stopReason !== "aborted" &&
+      message.stopReason !== "error"
+        ? calculateContextTokens(message.usage)
+        : 0;
+    input = used > 0 ? used : input + Math.ceil((estimateTokens(message) * 4) / 3.5);
+    latest = Math.max(latest, message.timestamp);
+  }
+  return contextWindow - input - 4_096;
 }
 
 export function messageTokens(message: AgentMessage): number {

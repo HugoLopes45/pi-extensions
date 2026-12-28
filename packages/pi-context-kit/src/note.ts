@@ -10,7 +10,7 @@ export interface NoteRequest {
   sessionId: string;
   /** Live context without reserialization; prompt-cache reuse is provider-dependent. */
   messages: readonly Message[];
-  /** The session's level: Anthropic drops the cached messages when thinking differs. */
+  /** Some Anthropic models drop the cached messages when this differs from the session's level. */
   reasoning: ThinkingLevel | undefined;
   focus?: string | undefined;
   signal: AbortSignal;

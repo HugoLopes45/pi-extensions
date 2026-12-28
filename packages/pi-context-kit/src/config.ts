@@ -78,6 +78,22 @@ export function ownThreshold(config: ContextKitConfig, contextWindow: number): n
 }
 
 /**
+ * The output tokens left for a summary, or undefined when too few for thinking and a useful text: the
+ * request would pause the agent and then fail. 8,192 is half of what Pi reserves for a reply by default.
+ * A thirty-second of the threshold keeps small windows able to compact. `window` is the output that
+ * the model's own limit still allows.
+ */
+export function summaryRoom(
+  threshold: number,
+  ratio: number,
+  kept: number,
+  window = Number.POSITIVE_INFINITY,
+): number | undefined {
+  const room = Math.min(Math.floor(threshold * ratio - kept), window);
+  return room >= Math.max(1, Math.min(8_192, Math.floor(threshold / 32))) ? room : undefined;
+}
+
+/**
  * How many tokens before the threshold the background note starts: an eighth of the threshold,
  * so the band scales with the window, bounded so small windows do not start a note every turn
  * and large ones do not miss too much history.

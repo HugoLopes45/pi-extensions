@@ -22,6 +22,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** Pi's default. A note at Pi's own limit needs it: pi-ai keeps 4,096 tokens of the window free. */
+const PI_RESERVE = 16_384;
+
 /** Replaces the context-kit namespace of Pi's settings.json. */
 function writeContextKitSettings(agentDir: string, options: unknown) {
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ "context-kit": options }));
@@ -33,7 +36,7 @@ function readJson(path: string): unknown {
 
 function start(
   responses: FauxResponseStep[],
-  contextWindow?: number,
+  window?: number | { contextWindow: number; reserveTokens: number },
   compactionEnabled?: boolean,
   contextKit?: unknown,
   keepRecentTokens?: number,
@@ -42,7 +45,7 @@ function start(
 ) {
   return startSession({
     responses,
-    contextWindow,
+    ...(typeof window === "object" ? window : { contextWindow: window }),
     compactionEnabled,
     contextKit,
     keepRecentTokens,
@@ -966,7 +969,7 @@ describe("pi-context-kit inside Pi", () => {
     };
     const { session } = await start(
       Array.from({ length: 8 }, () => reply),
-      19_000,
+      { contextWindow: 34_384, reserveTokens: PI_RESERVE },
       true,
       {
         threshold: "pi",
@@ -1030,7 +1033,7 @@ describe("pi-context-kit inside Pi", () => {
       };
       const { session, agentDir } = await start(
         Array.from({ length: 8 }, () => reply),
-        19_000,
+        { contextWindow: 34_384, reserveTokens: PI_RESERVE },
         true,
         {
           threshold: "pi",
@@ -1096,7 +1099,7 @@ describe("pi-context-kit inside Pi", () => {
       };
       const { session, cwd } = await start(
         Array.from({ length: 12 }, () => reply),
-        17_500,
+        { contextWindow: 32_884, reserveTokens: PI_RESERVE },
         true,
         {
           threshold,
@@ -1454,7 +1457,7 @@ describe("pi-context-kit inside Pi", () => {
     };
     const { session } = await start(
       Array.from({ length: 8 }, () => reply),
-      15_000,
+      { contextWindow: 30_384, reserveTokens: PI_RESERVE },
       true,
       {
         threshold: "pi",
@@ -1619,7 +1622,7 @@ describe("pi-context-kit inside Pi", () => {
 
   it.each([
     ["soft is not in methodOrder", 200_000, ["handoff", "shake"]],
-    ["the threshold equals Pi's", 14_000, ["soft"]],
+    ["the threshold equals Pi's", 29_384, ["soft"]],
   ])("writes no early summary when %s", async (_, contextWindow, order) => {
     const main = [
       fauxAssistantMessage(fauxToolCall("read", { path: "b.ts" })),
@@ -1640,7 +1643,7 @@ describe("pi-context-kit inside Pi", () => {
     };
     const { session } = await start(
       Array.from({ length: 8 }, () => reply),
-      contextWindow,
+      { contextWindow, reserveTokens: PI_RESERVE },
       true,
       {
         threshold: 13_000,
@@ -1873,7 +1876,7 @@ describe("pi-context-kit inside Pi", () => {
     },
   );
 
-  it.each([19_000, 200_000])(
+  it.each([34_384, 200_000])(
     "shakes after a failed handoff with a %i-token context window",
     async (contextWindow) => {
       const main = [
@@ -1896,7 +1899,7 @@ describe("pi-context-kit inside Pi", () => {
       };
       const { session } = await start(
         Array.from({ length: 8 }, () => reply),
-        contextWindow,
+        { contextWindow, reserveTokens: PI_RESERVE },
         true,
         {
           threshold: 18_000,
