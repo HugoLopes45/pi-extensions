@@ -25,6 +25,10 @@ afterEach(() => {
 interface SessionInput {
   responses: FauxResponseStep[];
   contextWindow?: number | undefined;
+  /** Pi compacts when less than this is left of the window. */
+  reserveTokens?: number | undefined;
+  /** More options of the provider, such as its id. */
+  faux?: { provider: string } | undefined;
   compactionEnabled?: boolean | undefined;
   contextKit?: unknown;
   keepRecentTokens?: number | undefined;
@@ -40,6 +44,7 @@ export async function startSession(input: SessionInput) {
   const {
     responses,
     contextWindow = 200_000,
+    reserveTokens = 1_000,
     compactionEnabled = true,
     contextKit,
     keepRecentTokens = 1_000,
@@ -61,6 +66,7 @@ export async function startSession(input: SessionInput) {
   if (Object.keys(agentSettings).length > 0)
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify(agentSettings));
   const faux = fauxProvider({
+    ...input.faux,
     models: ["faux-1", "faux-2"].map((id) => ({
       id,
       contextWindow,
@@ -73,7 +79,7 @@ export async function startSession(input: SessionInput) {
     retry: { enabled: false },
     compaction: {
       enabled: compactionEnabled,
-      reserveTokens: 1_000,
+      reserveTokens,
       keepRecentTokens,
     },
     ...input.settings,

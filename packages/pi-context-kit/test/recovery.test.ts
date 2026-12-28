@@ -98,6 +98,7 @@ async function startAgent(input: {
   answer: (request: Request, asked: Request[]) => Answer;
   contextKit: Record<string, unknown>;
   contextWindow?: number;
+  reserveTokens?: number;
   settings?: Record<string, unknown>;
 }) {
   const asked: Request[] = [];
@@ -127,6 +128,7 @@ async function startAgent(input: {
   const { session, faux, cwd } = await startSession({
     responses: Array.from({ length: 200 }, () => reply),
     contextWindow: input.contextWindow,
+    reserveTokens: input.reserveTokens,
     contextKit: {
       supersedeReads: false,
       pruneEnabled: false,
@@ -626,25 +628,26 @@ describe("a note that is still being written above the threshold", () => {
   });
 
   it.each([
-    ["a late note", 1, { threshold: "pi" }],
-    ["a new note", 1, { threshold: "pi", background: false }],
-    ["Pi's summary", 4, { threshold: 30_000, methodOrder: ["soft"] }],
+    ["a late note", "note", 1, { threshold: "pi" }],
+    ["a new note", "note", 1, { threshold: "pi", background: false }],
+    ["Pi's summary", "summary", 4, { threshold: 30_000, methodOrder: ["soft"] }],
   ])(
     "ends on Escape during %s at Pi's own limit, and compacts at the next message",
-    async (_, files, contextKit) => {
+    async (_, kind, files, contextKit) => {
       const agent = await startAgent({
         path: () => Array.from({ length: files }, () => "b.ts"),
         stops: [10],
         answer: ({ signal }, asked) =>
           asked.length === 1 ? untilAbort(signal, new Promise(() => {})) : note("After Escape"),
-        contextWindow: 41_000,
+        contextWindow: 56_384,
+        reserveTokens: 16_384,
         contextKit,
       });
       const { session, asked } = agent;
       const notices = await noticesOf(session);
       const run = session.prompt(`Read b.ts. ${history.repeat(files > 1 ? 2 : 1)}`);
       await agent.settled();
-      expect(asked).toHaveLength(1);
+      expect(asked.map((request) => request.kind)).toEqual([kind]);
       await session.abort();
       await run;
       expect(asked).toHaveLength(1);
@@ -691,7 +694,8 @@ describe("a note that is still being written above the threshold", () => {
         path: (turn) => (turn === 1 ? ["block.ts", "old.ts"] : ["block.ts", "y.txt"]),
         stops: [3],
         answer: () => pending.promise,
-        contextWindow: 41_000,
+        contextWindow: 56_384,
+        reserveTokens: 16_384,
         // One eighth past this threshold is above Pi's own limit of 40,000.
         contextKit: {
           ...fullShake,
@@ -748,11 +752,12 @@ describe("a note that is still being written above the threshold", () => {
           signal,
           later(600, () => note("Late note")),
         ),
-      contextWindow: 41_000,
+      contextWindow: 56_384,
+      reserveTokens: 16_384,
       contextKit: { threshold: "pi" },
     });
     await session.prompt("Read b.ts");
-    expect(asked).toHaveLength(1);
+    expect(asked.map(({ kind }) => kind)).toEqual(["note"]);
     expect(compactions(session)).toHaveLength(1);
     expect(compactions(session)[0]?.summary).toContain("Late note");
   });
@@ -763,7 +768,8 @@ describe("a note that is still being written above the threshold", () => {
       stops: [10],
       answer: ({ kind, signal }) =>
         kind === "note" ? untilAbort(signal, later(600, failure)) : summary(),
-      contextWindow: 41_000,
+      contextWindow: 56_384,
+      reserveTokens: 16_384,
       contextKit: { threshold: "pi" },
     });
     await session.prompt("Read b.ts");
@@ -775,7 +781,8 @@ describe("a note that is still being written above the threshold", () => {
       path: "block.ts",
       stops: [10],
       answer: ({ signal }) => untilAbort(signal, new Promise(() => {})),
-      contextWindow: 41_000,
+      contextWindow: 56_384,
+      reserveTokens: 16_384,
       contextKit: {
         threshold: "pi",
         methodOrder: ["handoff", "shake"],
@@ -806,7 +813,8 @@ describe("a note that is still being written above the threshold", () => {
           return note(`Written note ${length}`);
         });
       },
-      contextWindow: 41_000,
+      contextWindow: 56_384,
+      reserveTokens: 16_384,
       contextKit: { threshold: "pi", supersedeReads: true },
     });
     writeFileSync(join(cwd, "x.txt"), `${"x".repeat(99)}\n`.repeat(320));

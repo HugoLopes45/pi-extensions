@@ -2,6 +2,7 @@ import { existsSync, renameSync } from "node:fs";
 
 import {
   type Api,
+  clampThinkingLevel,
   getCurrentSystemMessage,
   type Message,
   type Model,
@@ -18,6 +19,7 @@ import {
   getLatestCompactionEntry,
   type ProjectedSessionEntry,
   type SessionBeforeCompactEvent,
+  serializeConversation,
   type SessionEntry,
   SettingsManager,
   type TurnEndEvent,
@@ -46,6 +48,7 @@ import {
   type ContextKitConfig,
   ownThreshold,
   speculationLead,
+  summaryRoom,
   writesHandoff,
 } from "../src/config.ts";
 import {
@@ -60,8 +63,9 @@ import {
   editedEntryIds,
   projectedMessages,
   toDrafts,
+  windowRoom,
 } from "../src/context.ts";
-import { handoffSummary, userReferences } from "../src/handoff.ts";
+import { handoffContext, handoffSummary, userReferences } from "../src/handoff.ts";
 import { type MaintenancePlan, planMaintenance } from "../src/maintain.ts";
 import {
   contextKitMenuSpec,
@@ -129,9 +133,36 @@ export default function contextKit(pi: ExtensionAPI): void {
     return config;
   };
 
-  const reasoning = () => {
+  /**
+   * Thinking counts toward the output cap, so a high level can use all of it before the text starts.
+   * A lower level is used only where it keeps the cached conversation: on models that take the effort
+   * after the messages, and for Pi's summary, which does not send the conversation as is.
+   * A model without `medium` gets its next level up, which is never above the session's own.
+   */
+  const summaryLevel = (model: Model<Api>) => {
     const level = pi.getThinkingLevel();
+    return level === "high" || level === "xhigh" || level === "max"
+      ? clampThinkingLevel(model, "medium")
+      : level;
+  };
+
+  const reasoning = (ctx: ExtensionContext, model: Model<Api>) => {
+    const { compat } = model;
+    const free = compat && "supportsMidConvoEffort" in compat && compat.supportsMidConvoEffort;
+    // With the ChatGPT sign-in on `openai`, pi-ai sends the effort before the messages.
+    const early = model.provider === "openai" && ctx.modelRegistry.isUsingOAuth(model);
+    const level = free && !early ? summaryLevel(model) : pi.getThinkingLevel();
     return level === "off" ? undefined : level;
+  };
+
+  /** The agent is paused meanwhile, and Pi shows no compaction for a request made in `turn_end`. */
+  const whilePaused = async <T>(ctx: ExtensionContext, work: () => Promise<T>): Promise<T> => {
+    ctx.ui.setWorkingMessage("Compacting the context (Escape to stop)");
+    try {
+      return await work();
+    } finally {
+      ctx.ui.setWorkingMessage();
+    }
   };
 
   const piSettings = () => SettingsManager.inMemory(pi.getSettings());
@@ -217,8 +248,6 @@ export default function contextKit(pi: ExtensionAPI): void {
     const keptEntryId = recentStart(ctx, keepRecentTokens);
     if (!keptEntryId) return undefined;
     const retained = keptTokens(ctx.sessionManager.buildSessionProjection().entries, keptEntryId);
-    const availableTokens = Math.floor(limit * config.progressRatio - retained);
-    if (availableTokens <= 0) return undefined;
     const start = input.entries.findIndex((entry) => entry.sourceEntry.id === keptEntryId);
     // As in Pi, the previous summary goes to the update prompt, not into the history.
     const previous = input.entries.findIndex(
@@ -226,28 +255,38 @@ export default function contextKit(pi: ExtensionAPI): void {
     );
     if (start <= previous + 1) return undefined;
     const source = input.entries[previous]?.sourceEntry;
-    const { text, usage } = await generateSummaryWithUsage(
-      projectedMessages(input.entries.slice(previous + 1, start)),
-      model,
-      reserveTokens,
-      undefined,
-      undefined,
-      ctx.signal,
-      undefined,
-      source?.type === "compaction" ? source.summary : undefined,
-      pi.getThinkingLevel(),
-      // The registry resolves auth per request, as for handoff notes. Pi caps the summary only by
-      // the model, so a longer one would be generated and then rejected by `fits` below.
-      (model, context, options) =>
-        ctx.modelRegistry.streamSimple(model, context, {
-          ...options,
-          maxTokens: Math.min(model.maxTokens, availableTokens),
-          timeoutMs: requestTimeoutMs(),
-        }),
-      undefined,
-      undefined,
-      undefined,
-      ctx.sessionManager.getSessionId(),
+    const previousSummary = source?.type === "compaction" ? source.summary : undefined;
+    const history = projectedMessages(input.entries.slice(previous + 1, start));
+    // This request holds the history as one text, plus Pi's instructions of less than 1,000 tokens.
+    const content = `${serializeConversation(convertToLlm(history))}${previousSummary ?? ""}`;
+    const window =
+      windowRoom(model.contextWindow, [{ role: "user", content, timestamp: 0 }]) - 1_000;
+    const availableTokens = summaryRoom(limit, config.progressRatio, retained, window);
+    if (availableTokens === undefined) return undefined;
+    const { text, usage } = await whilePaused(ctx, () =>
+      generateSummaryWithUsage(
+        history,
+        model,
+        reserveTokens,
+        undefined,
+        undefined,
+        ctx.signal,
+        undefined,
+        previousSummary,
+        summaryLevel(model),
+        // The registry resolves auth per request, as for handoff notes. Pi caps the summary only by
+        // the model, so a longer one would be generated and then rejected by `fits` below.
+        (model, context, options) =>
+          ctx.modelRegistry.streamSimple(model, context, {
+            ...options,
+            maxTokens: Math.min(model.maxTokens, availableTokens),
+            timeoutMs: requestTimeoutMs(),
+          }),
+        undefined,
+        undefined,
+        undefined,
+        ctx.sessionManager.getSessionId(),
+      ),
     );
     if (!text.trim()) throw new Error("the summary is empty");
     const summary = handoffSummary(text, input.branch);
@@ -293,23 +332,29 @@ export default function contextKit(pi: ExtensionAPI): void {
       if (result) return result;
     }
     const retained = keptTokens(entries, input.keptEntryId);
-    const availableTokens = Math.floor(input.limit * input.config.progressRatio - retained);
-    if (!input.allowFresh || availableTokens <= 0) {
-      input.cancelBackground();
-      return undefined;
-    }
     input.cancelBackground();
-    const note = await requestNote({
-      registry: ctx.modelRegistry,
-      model: input.model,
-      sessionId: ctx.sessionManager.getSessionId(),
-      messages: convertToLlm(projectedMessages(entries)),
-      reasoning: reasoning(),
-      focus: input.focus,
-      signal: input.signal,
-      maxTokens: Math.min(input.model.maxTokens, availableTokens),
-      timeoutMs: requestTimeoutMs(),
-    });
+    if (!input.allowFresh) return undefined;
+    const messages = convertToLlm(projectedMessages(entries));
+    const window = windowRoom(
+      input.model.contextWindow,
+      handoffContext(messages, input.focus).messages,
+    );
+    const { progressRatio } = input.config;
+    const availableTokens = summaryRoom(input.limit, progressRatio, retained, window);
+    if (availableTokens === undefined) return undefined;
+    const note = await whilePaused(ctx, () =>
+      requestNote({
+        registry: ctx.modelRegistry,
+        model: input.model,
+        sessionId: ctx.sessionManager.getSessionId(),
+        messages,
+        reasoning: reasoning(ctx, input.model),
+        focus: input.focus,
+        signal: input.signal,
+        maxTokens: Math.min(input.model.maxTokens, availableTokens),
+        timeoutMs: requestTimeoutMs(),
+      }),
+    );
     const written = compaction(note, input.keptEntryId, retained);
     if (!written) throw new Error("the note is too long");
     return written;
@@ -326,9 +371,11 @@ export default function contextKit(pi: ExtensionAPI): void {
     if (!config.background || !keptEntryId || resting(failedNote, turn)) return;
     if (result.tokens <= limit - speculationLead(limit)) return;
     if (result.tokens > limit) return;
-    const budget = Math.floor(limit * config.progressRatio - keptTokens(turn.entries, keptEntryId));
-    if (budget <= 0) return;
+    const kept = keptTokens(turn.entries, keptEntryId);
     const context = messages();
+    const window = windowRoom(model.contextWindow, handoffContext(context).messages);
+    const budget = summaryRoom(limit, config.progressRatio, kept, window);
+    if (budget === undefined) return;
     const maxTokens = Math.min(model.maxTokens, budget);
     const started = background.start(
       turn.current,
@@ -339,7 +386,7 @@ export default function contextKit(pi: ExtensionAPI): void {
           model,
           sessionId: ctx.sessionManager.getSessionId(),
           messages: context,
-          reasoning: reasoning(),
+          reasoning: reasoning(ctx, model),
           signal,
           maxTokens,
           timeoutMs: requestTimeoutMs(),
@@ -365,7 +412,7 @@ export default function contextKit(pi: ExtensionAPI): void {
   /** Pauses the agent for the note in progress. A failure counts for the model that wrote the note. */
   const awaitNote = async (turn: Turn) => {
     const { ctx, current, model } = turn;
-    await background.finish(ctx.signal);
+    await whilePaused(ctx, () => background.finish(ctx.signal));
     if (ctx.signal?.aborted || background.noteState(current) === "ready") return;
     failedNote = nextFailure(failedNote, {
       ...turn,
