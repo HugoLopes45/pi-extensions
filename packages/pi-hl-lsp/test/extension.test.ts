@@ -187,6 +187,16 @@ async function session(enabled: boolean, mode = "normal", options: SessionOption
   return { runtime, faux, requests, spawnLog, agentDir, cwd, dispose };
 }
 
+// The checks after an edit have a fixed limit, so the server starts on another file before the edit.
+async function startServer(state: Awaited<ReturnType<typeof session>>) {
+  await writeFile(join(state.cwd, "start.ts"), "const start = 1;\n");
+  await tool(state, "hl_lsp_hover", { file: "start.ts", line: 1, symbol: "start" });
+  // The start outlives a hover that ran out of time.
+  await expect
+    .poll(() => tool(state, "hl_lsp_status", {}), { timeout: 10_000 })
+    .toMatchObject({ content: [{ type: "text", text: stringMatching(/running/u) }] });
+}
+
 async function tool(
   state: Awaited<ReturnType<typeof session>>,
   name: string,
@@ -1918,6 +1928,7 @@ it.each(["caller-push", "caller-pull", "caller-batched"])(
   "detects a broken caller after a native edit (%s)",
   async (mode) => {
     const state = await session(true, mode, { native: true });
+    await startServer(state);
     await writeFile(join(state.cwd, "caller.ts"), "value();\n");
     const result = await tool(state, "edit", {
       path: "index.ts",
@@ -1931,6 +1942,7 @@ it.each(["caller-unversioned", "caller-mixed"])(
   "shows an unversioned caller finding without blaming the edit (%s)",
   async (mode) => {
     const state = await session(true, mode, { native: true });
+    await startServer(state);
     await writeFile(join(state.cwd, "caller.ts"), "value();\n");
     const result = await tool(state, "write", {
       path: "index.ts",
@@ -2001,6 +2013,7 @@ it.each(["error-lines", "pull-incomplete-sibling", "pull-truncated-sibling"])(
 
 it("checks an available pull caller even if a later reference is missing", async () => {
   const state = await session(true, "caller-pull", { native: true });
+  await startServer(state);
   await writeFile(join(state.cwd, "index.ts"), "export const value = 1; // fanout\n");
   await writeFile(join(state.cwd, "caller.ts"), "value();\n");
   const result = await tool(state, "write", {
@@ -2024,6 +2037,7 @@ it("reports incomplete coverage for oversized symbol responses", async () => {
 
 it("checks multiple pull callers within one deadline before and after the edit", async () => {
   const state = await session(true, "caller-pull", { native: true });
+  await startServer(state);
   await writeFile(join(state.cwd, "index.ts"), "export const value = 1; // fanout\n");
   await writeFile(join(state.cwd, "caller.ts"), "value();\n");
   for (let i = 0; i < 8; i++) await writeFile(join(state.cwd, `more${i}.ts`), "value();\n");
@@ -2091,6 +2105,7 @@ it("says an edit was not checked while the server is still busy", async () => {
   const state = await session(true, "pull-progress-forever", {
     timeoutMs: 1500,
   });
+  await startServer(state);
   expect(await tool(state, "edit", { path: "index.ts", text: "ERROR\n" })).toMatchObject({
     content: [
       { type: "text", text: "Wrote index.ts" },
