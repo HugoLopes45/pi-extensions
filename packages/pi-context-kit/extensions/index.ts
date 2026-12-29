@@ -2,6 +2,7 @@ import { existsSync, renameSync } from "node:fs";
 
 import {
   type Api,
+  type AssistantMessage,
   clampThinkingLevel,
   getCurrentSystemMessage,
   type Message,
@@ -73,13 +74,45 @@ import {
   type ContextKitMenuView,
 } from "../src/menu.ts";
 import { planSettingsImports, type ScopeSource, type SettingsImport } from "../src/migrate.ts";
-import { requestNote } from "../src/note.ts";
+import { requestNote, type Spending, spendingOf } from "../src/note.ts";
 import { readEntry, searchEntries } from "../src/recall.ts";
 import { readSettingsFile, settingsPaths } from "../src/settings-file.ts";
 import { freedNotice, statusText } from "../src/status.ts";
 
 // One closure per session: Pi and pi-subagents load the extension once per session in the same process.
 export default function contextKit(pi: ExtensionAPI): void {
+  /** Pi counts the cost of a compaction it saves. This adds a request that ended without one. */
+  const recordUnused = ({ provider, model, usage }: Spending) => {
+    try {
+      // Some providers send the counts without their total, which Pi does not need.
+      const { input, output, cacheRead, cacheWrite, cost } = usage;
+      if (input + output + cacheRead + cacheWrite + cost.total === 0) return;
+      pi.appendUsage({ kind: "context-kit", provider, model, usage });
+    } catch {
+      // The provider sent no usage, or the session was replaced and has no totals left to join.
+    }
+  };
+  /** Records the response that `work` received when `work` then fails, as no compaction carries it. */
+  const recordIfUnused = async <T>(
+    work: (received: (response: AssistantMessage) => void) => Promise<T>,
+  ): Promise<T> => {
+    let response: AssistantMessage | undefined;
+    try {
+      return await work((received) => {
+        response = received;
+      });
+    } catch (error) {
+      if (response) recordUnused(spendingOf(response));
+      throw error;
+    }
+  };
+  /** The handoff returned to Pi, until Pi saves it with its cost. */
+  let draft: { summary: string; discard: () => void } | undefined;
+  /** Pi did not save the draft, so its note counts as unused again. */
+  const discardDraft = () => {
+    draft?.discard();
+    draft = undefined;
+  };
   /** The latest context, so a background note that finishes between turns updates the status. */
   let statusContext: ExtensionContext | undefined;
   const background = new BackgroundHandoff(() => {
@@ -90,7 +123,7 @@ export default function contextKit(pi: ExtensionAPI): void {
       // Pi throws on a ctx of a replaced session, which has no footer left to update.
       statusContext = undefined;
     }
-  });
+  }, recordUnused);
   let reported = "";
   /** The last failed threshold note, so it is retried after some change instead of at every turn. */
   let failedNote: Failure | undefined;
@@ -263,7 +296,7 @@ export default function contextKit(pi: ExtensionAPI): void {
       windowRoom(model.contextWindow, [{ role: "user", content, timestamp: 0 }]) - 1_000;
     const availableTokens = summaryRoom(limit, config.progressRatio, retained, window);
     if (availableTokens === undefined) return undefined;
-    const { text, usage } = await whilePaused(ctx, () =>
+    const write = (received: (response: AssistantMessage) => void) =>
       generateSummaryWithUsage(
         history,
         model,
@@ -276,23 +309,30 @@ export default function contextKit(pi: ExtensionAPI): void {
         summaryLevel(model),
         // The registry resolves auth per request, as for handoff notes. Pi caps the summary only by
         // the model, so a longer one would be generated and then rejected by `fits` below.
-        (model, context, options) =>
-          ctx.modelRegistry.streamSimple(model, context, {
+        async (model, context, options) => {
+          const stream = ctx.modelRegistry.streamSimple(model, context, {
             ...options,
             maxTokens: Math.min(model.maxTokens, availableTokens),
             timeoutMs: requestTimeoutMs(),
-          }),
+          });
+          received(await stream.result());
+          return stream;
+        },
         undefined,
         undefined,
         undefined,
         ctx.sessionManager.getSessionId(),
-      ),
-    );
-    if (!text.trim()) throw new Error("the summary is empty");
-    const summary = handoffSummary(text, input.branch);
-    if (!fits(summary.summary, retained, limit, config.progressRatio))
-      throw new Error("the summary is too long");
-    return { ...summary, firstKeptEntryId: keptEntryId, usage };
+      );
+    return recordIfUnused(async (received) => {
+      const { text, usage } = await whilePaused(ctx, () => write(received));
+      // Pi returns the partial text of a stopped request as a summary.
+      ctx.signal?.throwIfAborted();
+      if (!text.trim()) throw new Error("the summary is empty");
+      const summary = handoffSummary(text, input.branch);
+      if (!fits(summary.summary, retained, limit, config.progressRatio))
+        throw new Error("the summary is too long");
+      return { ...summary, firstKeptEntryId: keptEntryId, usage };
+    });
   };
 
   /**
@@ -329,7 +369,10 @@ export default function contextKit(pi: ExtensionAPI): void {
     if (ready) {
       const id = firstEntryAfter(branch, ready.leafId) ?? input.keptEntryId;
       const result = compaction(ready, id, keptTokens(entries, id));
-      if (result) return result;
+      if (result) {
+        draft = { summary: result.summary, discard: background.markUsed() };
+        return result;
+      }
     }
     const retained = keptTokens(entries, input.keptEntryId);
     input.cancelBackground();
@@ -353,10 +396,15 @@ export default function contextKit(pi: ExtensionAPI): void {
         signal: input.signal,
         maxTokens: Math.min(input.model.maxTokens, availableTokens),
         timeoutMs: requestTimeoutMs(),
+        onUnused: recordUnused,
       }),
     );
     const written = compaction(note, input.keptEntryId, retained);
-    if (!written) throw new Error("the note is too long");
+    if (!written) {
+      recordUnused(note);
+      throw new Error("the note is too long");
+    }
+    draft = { summary: written.summary, discard: () => recordUnused(note) };
     return written;
   };
 
@@ -390,6 +438,7 @@ export default function contextKit(pi: ExtensionAPI): void {
           signal,
           maxTokens,
           timeoutMs: requestTimeoutMs(),
+          onUnused: recordUnused,
         }),
       (error) => {
         try {
@@ -575,9 +624,12 @@ export default function contextKit(pi: ExtensionAPI): void {
     if (incompleteTurn(event)) return undefined;
     const result = await maintainTurn(event, ctx, config);
     if (ctx.signal?.aborted) {
+      discardDraft();
       background.cancel();
       return undefined;
     }
+    // Pi reports no event when it saves this one, or when a later extension drops it.
+    draft = undefined;
     // Pi replaces, rather than appends to, earlier handlers' boundary drafts.
     return result && { entries: [...event.entries, ...result.entries] };
   });
@@ -699,11 +751,15 @@ export default function contextKit(pi: ExtensionAPI): void {
   });
   // A compaction returned from turn_end emits no session_compact.
   pi.on("agent_end", (_event, ctx) => showStatus(ctx));
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", (event, ctx) => {
+    if (event.compactionEntry.summary === draft?.summary) draft = undefined;
+    discardDraft();
     background.cancel();
     showStatus(ctx);
   });
+  pi.on("session_compact_failed", discardDraft);
   pi.on("session_shutdown", () => {
+    discardDraft();
     background.cancel();
     statusContext = undefined;
   });
