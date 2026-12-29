@@ -11,6 +11,7 @@ import {
   isWriteToolResult,
   type ExtensionAPI,
   type ExtensionContext,
+  type ToolAnnotations,
   type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { errorText } from "pi-hl-utils/errors";
@@ -40,6 +41,30 @@ import { bounded } from "./text.js";
 
 // Language servers may load their toolchain before answering initialize.
 const SETUP_CHECK_TIMEOUT_MS = 15_000;
+/**
+ * The tool edits nothing itself. It may start an approved server, which can run project code or
+ * write files; consent for that comes from allowProjectExecution, not from this hint.
+ */
+const READ_ONLY: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+/** Edits project files, and a failure may leave partial edits. */
+const EDITS_FILES: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+/** Stops server processes; the next request starts a fresh one, so nothing is lost. */
+const STOPS_SERVER: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 const file = Type.String({ minLength: 1, maxLength: 4096 });
 const oneBased = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const navigation = Type.Object({
@@ -751,6 +776,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
       promptSnippet: promptSnippet[operation],
       promptGuidelines: [promptGuidelines[operation]],
       parameters: navigation,
+      annotations: READ_ONLY,
       executionMode: "sequential",
       execute: async (_id, params, signal, _update, ctx) =>
         execute(
@@ -770,6 +796,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.status,
     promptGuidelines: [promptGuidelines.status],
     parameters: Type.Object({}),
+    annotations: READ_ONLY,
     executionMode: "sequential",
     execute: async () => {
       if (!controller) return toolResult("status", unavailable(issue));
@@ -791,6 +818,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     parameters: Type.Object({
       server: Type.String({ minLength: 1, maxLength: 64 }),
     }),
+    annotations: STOPS_SERVER,
     executionMode: "sequential",
     execute: async (_id, params) => {
       const header = `reload ${params.server}`;
@@ -816,6 +844,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.rename,
     promptGuidelines: [promptGuidelines.rename],
     parameters: rename,
+    annotations: EDITS_FILES,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) => {
       const header = `rename ${displayPath(ctx.cwd, params.file)}`;
@@ -852,6 +881,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.rename_file,
     promptGuidelines: [promptGuidelines.rename_file],
     parameters: renameFile,
+    annotations: EDITS_FILES,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) => {
       const header = `rename_file ${displayPath(ctx.cwd, params.old_path)} -> ${displayPath(ctx.cwd, params.new_path)}`;
@@ -880,6 +910,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.code_actions,
     promptGuidelines: [promptGuidelines.code_actions],
     parameters: navigation,
+    annotations: READ_ONLY,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) => {
       const header = `code_actions ${displayPath(ctx.cwd, params.file)}`;
@@ -908,6 +939,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.apply_code_action,
     promptGuidelines: [promptGuidelines.apply_code_action],
     parameters: applyCodeAction,
+    annotations: EDITS_FILES,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) => {
       const header = `apply_code_action ${displayPath(ctx.cwd, params.file)}`;
@@ -945,6 +977,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.workspace_symbols,
     promptGuidelines: [promptGuidelines.workspace_symbols],
     parameters: workspaceSymbols,
+    annotations: READ_ONLY,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) =>
       execute("workspace_symbols", ctx.cwd, params.file, undefined, signal, params.query),
@@ -957,6 +990,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.diagnostics,
     promptGuidelines: [promptGuidelines.diagnostics],
     parameters: diagnosticsInput,
+    annotations: READ_ONLY,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) => {
       const { file, paths } = params;
@@ -973,6 +1007,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
     promptSnippet: promptSnippet.symbols,
     promptGuidelines: [promptGuidelines.symbols],
     parameters: document,
+    annotations: READ_ONLY,
     executionMode: "sequential",
     execute: async (_id, params, signal, _update, ctx) =>
       execute("symbols", ctx.cwd, params.file, undefined, signal),

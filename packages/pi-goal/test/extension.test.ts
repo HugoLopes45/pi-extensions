@@ -1361,3 +1361,30 @@ it("retains usage and refuses to resume under the exhausted total budget", async
   await run("/goal resume", report(1, "Checked invoice"));
   expect(state()).toMatchObject({ status: "complete" });
 });
+
+it("tells permission extensions that only goal_status is read-only", async () => {
+  const { session } = await start();
+  // Every tool of this extension, strictly, so that a new one without annotations fails here.
+  const tools = session.getAllTools();
+  const own = tools.find(({ name }) => name === "goal_status")?.sourceInfo.path;
+  expect(
+    Object.fromEntries(
+      tools
+        .filter(({ sourceInfo }) => sourceInfo.path === own)
+        .map(({ name, annotations }) => [name, annotations]),
+    ),
+  ).toStrictEqual({
+    goal_status: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    goal: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  });
+});

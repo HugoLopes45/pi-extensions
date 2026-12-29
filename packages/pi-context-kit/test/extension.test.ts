@@ -2184,6 +2184,25 @@ describe("pi-context-kit inside Pi", () => {
     );
   });
 
+  it("tells permission extensions and the Onlooker that recall is read-only", async () => {
+    const { session } = await start([]);
+    // Every tool the extension registers, strictly: this session only enables some of them.
+    expect(
+      Object.fromEntries(
+        session.extensionRunner
+          .getAllRegisteredTools()
+          .map(({ definition }) => [definition.name, definition.annotations]),
+      ),
+    ).toStrictEqual({
+      recall: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    });
+  });
+
   it("ranks the user source above twenty previous recall results", async () => {
     const { session } = await start([
       fauxAssistantMessage("stored"),
