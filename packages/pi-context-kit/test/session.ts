@@ -35,8 +35,25 @@ interface SessionInput {
   legacyContextKit?: unknown;
   /** Loaded before pi-context-kit. */
   before?: ExtensionFactory | undefined;
+  /** Loaded after pi-context-kit. */
+  after?: ExtensionFactory | undefined;
   /** More of Pi's settings. */
   settings?: Record<string, unknown> | undefined;
+}
+
+/** Pi loads the extension from its file, or from its factory when other extensions surround it. */
+function extensionsOf({ before, after }: SessionInput) {
+  if (!before && !after)
+    return {
+      additionalExtensionPaths: [resolve(import.meta.dirname, "../extensions/index.ts")],
+      extensionFactories: [],
+    };
+  return {
+    additionalExtensionPaths: [],
+    extensionFactories: [before, contextKitExtension, after].filter(
+      (factory) => factory !== undefined,
+    ),
+  };
 }
 
 /** Pi's real session with the extension, and a provider that answers from `responses`. */
@@ -49,7 +66,6 @@ export async function startSession(input: SessionInput) {
     contextKit,
     keepRecentTokens = 1_000,
     legacyContextKit,
-    before,
   } = input;
   const agentDir = mkdtempSync(join(tmpdir(), "pi-context-kit-agent-"));
   const cwd = mkdtempSync(join(tmpdir(), "pi-context-kit-cwd-"));
@@ -107,10 +123,7 @@ export async function startSession(input: SessionInput) {
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    additionalExtensionPaths: before
-      ? []
-      : [resolve(import.meta.dirname, "../extensions/index.ts")],
-    extensionFactories: before ? [before, contextKitExtension] : [],
+    ...extensionsOf(input),
   });
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
