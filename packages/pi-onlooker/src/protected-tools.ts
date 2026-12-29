@@ -71,13 +71,26 @@ function detectionPath(file: FileHandle, real: string): string {
   return process.platform === "win32" ? real : `/dev/fd/${file.fd}`;
 }
 
+/**
+ * The open file's image type. Without a name for the open file, such as in a chroot without
+ * `/dev/fd`, it counts as text: opening its path again could read another file.
+ */
+async function imageType(file: FileHandle, real: string): Promise<string | null> {
+  try {
+    return await detectSupportedImageMimeTypeFromFile(detectionPath(file, real));
+  } catch (error) {
+    if (isMissingFileError(error)) return null;
+    throw error;
+  }
+}
+
 /** Pi's read operations on one open file, whose path was checked: its content is never reopened. */
 function readOperations(file: FileHandle, real: string): ReadOperations {
   return {
     access: async () => {},
     readFile: () => file.readFile(),
     createReadStream: () => fileChunks(file),
-    detectImageMimeType: () => detectSupportedImageMimeTypeFromFile(detectionPath(file, real)),
+    detectImageMimeType: () => imageType(file, real),
   };
 }
 

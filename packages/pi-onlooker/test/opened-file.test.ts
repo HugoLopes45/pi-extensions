@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import type * as NodeFsPromises from "node:fs/promises";
 import {
   link,
+  lstat,
   mkdir,
   mkdtemp,
   realpath,
@@ -15,8 +16,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { contentText } from "@earendil-works/pi-ai";
+import type * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import {
   createReadToolDefinition,
   defineTool,
@@ -33,6 +36,7 @@ const hooks = vi.hoisted(() => ({
   opened: undefined as ((file: NodeFsPromises.FileHandle) => Promise<void>) | undefined,
   stated: undefined as (() => void) | undefined,
   resolved: undefined as (() => void) | undefined,
+  detected: undefined as string | undefined,
 }));
 
 // Only the sources under test see these: Pi loads its own modules natively.
@@ -64,6 +68,16 @@ vi.mock("node:fs", async (original) => {
   return { ...real, realpathSync };
 });
 
+// The real detection, on another path when a test sets one.
+vi.mock("@earendil-works/pi-coding-agent", async (original) => {
+  const real = await original<typeof PiCodingAgent>();
+  return {
+    ...real,
+    detectSupportedImageMimeTypeFromFile: (path: string) =>
+      real.detectSupportedImageMimeTypeFromFile(hooks.detected ?? path),
+  };
+});
+
 let base: string;
 let root: string;
 let secret: string;
@@ -84,6 +98,7 @@ afterEach(async () => {
   hooks.opened = undefined;
   hooks.stated = undefined;
   hooks.resolved = undefined;
+  hooks.detected = undefined;
   await rm(base, { recursive: true, force: true });
 });
 
@@ -317,6 +332,43 @@ describe("reading from the open file", () => {
     expect((await run("read", { path: "pipe" })).isError).toBe(true);
   });
 
+  it("does not wait on a FIFO that takes the path once it was checked", async () => {
+    const path = join(root, "src", "a.ts");
+    hooks.opened = async (file) => {
+      hooks.opened = undefined;
+      const named = await file.stat({ bigint: true });
+      vi.spyOn(file, "stat").mockImplementationOnce(async () => {
+        shell("mv", path, join(base, "moved.ts"));
+        shell("mkfifo", path);
+        return named;
+      });
+    };
+    const reading = run("read", { path: "src/a.ts" });
+    const result = await Promise.race([reading, delay(10_000, "blocked", { ref: false })]);
+    if (result === "blocked") {
+      // A writer releases the blocked read, so that the failure does not hang the test run.
+      await writeFile(path, "");
+      await reading;
+    }
+    expect((await lstat(path)).isFIFO()).toBe(true);
+    expect(result).toMatchObject({ isError: false, text: "needle safe\n" });
+  }, 20_000);
+
+  it("reads a file as text when nothing names the open file", async () => {
+    hooks.detected = join(root, "no-descriptor");
+    expect(await run("read", { path: "src/a.ts" })).toMatchObject({
+      isError: false,
+      text: "needle safe\n",
+    });
+  });
+
+  it("shows any other failure of the image detection", async () => {
+    hooks.detected = root;
+    const result = await run("read", { path: "src/a.ts" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("EISDIR");
+  });
+
   it("reads a range of a file longer than one chunk", async () => {
     const lines = Array.from({ length: 30_000 }, (_line, index) => `é line ${index + 1}`);
     await writeFile(join(root, "long.txt"), lines.join("\n"));
@@ -422,6 +474,13 @@ describe("reading from the open file", () => {
     const { text } = await run("grep", { pattern: "needle", path: "nul.txt" });
     // The numbers depend on whether ripgrep counts NUL as a line end.
     expect(text).toMatch(/^nul\.txt:\d+: needle one\nnul\.txt:\d+: needle two$/);
+  });
+
+  it("a single-file search keeps matches when ripgrep counts NUL as a line end", async () => {
+    // With a byte order mark, ripgrep never searches a memory map, on any system.
+    await writeFile(join(root, "nul.txt"), "\ufeffa\0b\nneedle one\nc\0d\nneedle two\n");
+    const { text } = await run("grep", { pattern: "needle", path: "nul.txt" });
+    expect(text).toBe("nul.txt:3: needle one\nnul.txt:6: needle two");
   });
 
   it("a folder search never takes the end of a denied file for Pi's notice", async () => {
