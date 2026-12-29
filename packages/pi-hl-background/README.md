@@ -26,7 +26,7 @@ Give a Bash job a short, non-sensitive `label` to identify it in the widget and 
 
 ## Quick start
 
-Use Node.js 22.19 or later and the Node.js distribution of Pi 1.10.0 on macOS or Linux. No tmux or external timeout utility is required.
+Use Node.js 22.19 or later and the Node.js distribution of Pi 1.12.0 on macOS or Linux. No tmux or external timeout utility is required.
 
 1. Load the extension without another Bash replacement.
 2. Ask Pi to run `sleep 45; echo finished` with Bash and omit `background`. By default, Bash returns a job number after 30 seconds.

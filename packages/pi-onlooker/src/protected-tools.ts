@@ -119,12 +119,9 @@ export function createProtectedReadTools(
   }
 
   async function checked(input: string | undefined): Promise<string> {
-    const requested = resolve(root, (input ?? ".").replace(/^@/, ""));
-    const canonical = await permitted(requested);
-    // Pi rewrites these spaces after our check, including in canonical symlink targets.
-    const rewritten = /[\u00a0\u2000-\u200a\u202f\u205f\u3000]/u;
-    if (!canonical || rewritten.test(requested) || rewritten.test(canonical))
-      throw new Error(`Onlooker cannot read ${input ?? "."}`);
+    // Pi tries other spellings only for a path that names nothing, and this one exists.
+    const canonical = await permitted(resolve(root, input ?? "."));
+    if (!canonical) throw new Error(`Onlooker cannot read ${input ?? "."}`);
     return canonical;
   }
 

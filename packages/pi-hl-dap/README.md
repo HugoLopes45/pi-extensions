@@ -23,7 +23,7 @@ Configure an adapter and a launch profile before asking Pi to debug a program.
 
 ## Quick start
 
-You need macOS or Linux, Node.js 22.19 or later, Pi 1.10.0, and a user-managed Debug Adapter executable. Windows is unsupported.
+You need macOS or Linux, Node.js 22.19 or later, Pi 1.12.0, and a user-managed Debug Adapter executable. Windows is unsupported.
 
 1. Install the package with the command above.
 2. Add an adapter and a launch profile under `hlDap` in Pi settings, as shown in [Settings](#settings).

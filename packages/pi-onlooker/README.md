@@ -39,7 +39,7 @@ The agent reads it at its next step and corrects its work. You do nothing.
 
 ## Quick start
 
-You need Pi 1.10.0 and Node.js 22.19 or later.
+You need Pi 1.12.0 and Node.js 22.19 or later.
 
 1. Install the package with the command above.
 2. In Pi, run `/onlooker on --global`. The Onlooker stays off until you turn it on.
@@ -142,7 +142,7 @@ Each Review can make several paid requests to the Onlooker model. Each request r
 
 - It cannot edit files, run commands or use the network.
 - The Onlooker runs in its own private Pi session, with the agent's providers and credentials. That session loads no other extension, skill or context file.
-- Its tools can only read: `read`, `grep`, `find`, `ls`. They see the project folder, but cannot read the observed session journal, even inside that folder. They refuse known secret filenames such as `.env`, private keys, credentials and `.git`. Paths containing Unicode spaces that Pi rewrites are rejected.
+- Its tools can only read: `read`, `grep`, `find`, `ls`. They see the project folder, but cannot read the observed session journal, even inside that folder. They refuse known secret filenames such as `.env`, private keys, credentials and `.git`. They open a path exactly as written, and refuse one that does not exist.
 - The extension itself runs with Pi's permissions. Install it only if you trust it.
 
 ## Troubleshooting

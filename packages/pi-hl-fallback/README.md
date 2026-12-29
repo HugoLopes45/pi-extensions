@@ -22,7 +22,7 @@ Then create a chain of models and select it with `/model`.
 
 ## Quick start
 
-Use Node.js 22.19 or later and Pi 1.10.0, with credentials for at least two models.
+Use Node.js 22.19 or later and Pi 1.12.0, with credentials for at least two models.
 
 1. Create `~/.pi/agent/hl-fallback.json` (or `$PI_CODING_AGENT_DIR/hl-fallback.json`), or run `/fallback` and create a chain in the menu:
 
@@ -87,7 +87,7 @@ In the terminal, `/fallback` opens a menu that edits every setting and chain, sh
 
 **No delay.** Pi waits before it retries, which another model does not need. When one is free, the run continues on it at once. When the error is of a kind that Pi retries, the recorded text says so. Pi's delay stays before another try on the same model. It also runs when the session outgrows the failed model before that second try, although the run then continues on another model. A follow-up queued during the failed request waits for the interrupted work, as it does without a failure. The terminal still prints Pi's own error lines first: a hint to report a bug and, after the second try on the same model, `Retry failed after 1 attempts`. The run is not over, as the `Fallback:` line below them shows.
 
-**What stays visible.** A bad request, a context overflow, a moderation refusal, a policy or permission 403 and any other 404 stop as they do in Pi. An abort stops the run.
+**What stays visible.** A bad request, a context overflow, a moderation refusal, output that broke a tool's schema, a policy or permission 403 and any other 404 stop as they do in Pi. An abort stops the run. After output that broke a tool's schema, Pi's retries stay on the same model and relax only tools with `strict: "prefer"`. A tool with `strict: "require"` stays strict, so it can fail until Pi's retries run out.
 
 **Completed work is kept.** The failed response is removed from the context sent to the next model. Completed tool calls and their results stay, so they are not run again.
 

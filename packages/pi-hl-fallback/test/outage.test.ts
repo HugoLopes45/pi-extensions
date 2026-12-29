@@ -60,6 +60,32 @@ it("stays silently on the model whose second attempt works", async () => {
   expect(notices).toEqual([]);
 });
 
+// The exact text of Pi's Anthropic provider.
+const SCHEMA_BROKEN = failure(
+  "Claude's output did not match a strict schema (schema_enforcement_failed); the request can be sent again",
+);
+
+it("leaves output that broke a tool's schema to Pi's own retry", async () => {
+  const { session, fauxes, served, notices } = await start({ retry: RETRY });
+  fauxes.alpha.setResponses([SCHEMA_BROKEN, SCHEMA_BROKEN, answer("fine")]);
+  fauxes.beta.setResponses(always(answer("from beta")));
+  await session.prompt("Work");
+  expect(last(session)).toMatchObject({ provider: "alpha", text: "fine" });
+  expect(served()).toEqual([3, 0, 0]);
+  expect(notices).toEqual([]);
+});
+
+it("starts no cooldown after output that broke a tool's schema", async () => {
+  const { session, fauxes, served } = await start();
+  fauxes.alpha.setResponses([SCHEMA_BROKEN, answer("fine")]);
+  fauxes.beta.setResponses(always(answer("from beta")));
+  await session.prompt("Work");
+  expect(last(session)).toMatchObject({ provider: "alpha", stop: "error" });
+  await session.prompt("Again");
+  expect(last(session)).toMatchObject({ provider: "alpha", text: "fine" });
+  expect(served()).toEqual([2, 0, 0]);
+});
+
 it.each([
   ["an outage", failure("502 Bad Gateway"), [3, 2, 2]],
   ["an overload", failure("overloaded_error"), [2, 1, 1]],
