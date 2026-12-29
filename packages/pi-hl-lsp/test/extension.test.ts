@@ -2229,22 +2229,98 @@ it("leaves an edit unformatted unless formatOnWrite is set", async () => {
   expect(await readFile(state.spawnLog, "utf8")).not.toContain("format");
 });
 
-it.each([
+const lookalikes = [
   ["@index.ts", "index.ts"],
   ["index\u202fname.ts", "index name.ts"],
-])("formats only the path Pi writes for %s", async (path, target) => {
+  ["index\u3000name.ts", "index name.ts"],
+] as const;
+
+it.each(lookalikes)("formats only the path Pi writes for %j", async (path, decoy) => {
   const state = await session(true, "format", {
     native: true,
     formatOnWrite: true,
   });
-  await writeFile(join(state.cwd, path), "  const untouched = 0;\n");
+  await writeFile(join(state.cwd, decoy), "  const untouched = 0;\n");
   const result = await tool(state, "write", {
     path,
     content: "  const value = 2;\n",
   });
-  expect(await readFile(join(state.cwd, path), "utf8")).toBe("  const untouched = 0;\n");
-  expect(await readFile(join(state.cwd, target), "utf8")).toBe("const value = 2;\n");
-  expect(editOutput(result)).toContain(`formatted ${target}`);
+  expect(await readFile(join(state.cwd, decoy), "utf8")).toBe("  const untouched = 0;\n");
+  expect(await readFile(join(state.cwd, path), "utf8")).toBe("const value = 2;\n");
+  expect(editOutput(result)).toContain(`formatted ${path} (`);
+});
+
+it.each(lookalikes)("formats only the path Pi edits for %j", async (path, decoy) => {
+  const state = await session(true, "format", {
+    native: true,
+    formatOnWrite: true,
+  });
+  await writeFile(join(state.cwd, decoy), "  const untouched = 0;\n");
+  await writeFile(join(state.cwd, path), "  const value = 1;\n");
+  const result = await tool(state, "edit", {
+    path,
+    edits: [{ oldText: "value = 1", newText: "value = 2" }],
+  });
+  expect(await readFile(join(state.cwd, decoy), "utf8")).toBe("  const untouched = 0;\n");
+  expect(await readFile(join(state.cwd, path), "utf8")).toBe("const value = 2;\n");
+  expect(editOutput(result)).toContain(`formatted ${path} (`);
+});
+
+it.each([
+  ["Screenshot at 9.41.00 AM.ts", "Screenshot at 9.41.00\u202fAM.ts"],
+  ["index\u3000name.ts", "index name.ts"],
+])("formats and checks the spelling Pi finds for an edit of %j", async (typed, found) => {
+  const state = await session(true, "format-errors", {
+    native: true,
+    formatOnWrite: true,
+  });
+  await writeFile(join(state.cwd, found), "const old = ERROR;\n  const value = 1;\n");
+  const result = await tool(state, "edit", {
+    path: typed,
+    edits: [{ oldText: "value = 1", newText: "value = ERROR" }],
+  });
+  expect(await readFile(join(state.cwd, found), "utf8")).toBe(
+    "const old = ERROR;\nconst value = ERROR;\n",
+  );
+  // The error that was already there is not blamed, so the baseline came from the same file.
+  expect(editOutput(result)).toContain(
+    `hl-lsp: formatted ${found} (1 edits)\nhl-lsp: 1 new error in ${found}\n2:1 error 2322`,
+  );
+});
+
+it("leaves alone the file an edit would have found before a sibling write", async () => {
+  const state = await session(true, "format", {
+    native: true,
+    formatOnWrite: true,
+  });
+  const [path, decoy] = ["index\u3000name.ts", "index name.ts"];
+  await writeFile(join(state.cwd, decoy), "  const untouched = 0;\n");
+  state.faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("write", { path, content: "const value = 1;\n" }),
+        fauxToolCall("edit", {
+          path,
+          edits: [{ oldText: "const value = 1", newText: "  const value = 2" }],
+        }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage("done"),
+  ]);
+  await state.runtime.session.sendCustomMessage(
+    { customType: "test", content: "write, then edit", display: false },
+    { triggerTurn: true },
+  );
+  expect(await readFile(join(state.cwd, path), "utf8")).toBe("const value = 2;\n");
+  expect(await readFile(join(state.cwd, decoy), "utf8")).toBe("  const untouched = 0;\n");
+  const outputs = state.runtime.session.messages
+    .filter((message) => message.role === "toolResult")
+    .map((message) => editOutput(message));
+  // Both calls format the same file at once, so either may win. Neither may touch the other file.
+  expect(outputs).toHaveLength(2);
+  expect(outputs.join("\n")).toContain(`hl-lsp: formatted ${path} (`);
+  expect(outputs.join("\n")).not.toContain(decoy);
 });
 
 it("resolves parent segments before following a linked session cwd", async () => {

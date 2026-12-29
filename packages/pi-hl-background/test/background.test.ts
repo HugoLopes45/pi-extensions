@@ -2,11 +2,13 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdtempSync,
   statSync,
   readdirSync,
   renameSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -639,25 +641,160 @@ it("keeps the agent signal when the user opens /bg before delivery", async () =>
 
 it("recovers a result across reload before delivery without waking the model", async () => {
   const { manager, dirs } = savedJobs(1);
-  const { session, notices } = await start(30, manager);
+  const { session, notices, faux } = await start(30, manager);
   for (const dir of dirs) writeFileSync(resolve(dir, "result"), "7");
   await session.reload();
   expect(notices).toHaveLength(1);
   expect(notices[0]).toContain("#1: exit 7");
-  expect(session.messages).toHaveLength(0);
+  expect(session.messages).toMatchObject([
+    { role: "custom", content: "Background #1: exit 7", display: false },
+  ]);
+  expect(faux.state.callCount).toBe(0);
 });
+
+it.each(["0", "7", "worker lost"])(
+  "tells the agent once about a job that ended as %s while Pi was closed",
+  async (result) => {
+    const { manager, dirs } = savedJobs(2);
+    for (const dir of dirs) writeFileSync(resolve(dir, "result"), result);
+    writeFileSync(resolve(dirs[1] ?? "", "result"), "stopped");
+    const first = await start(30, manager);
+    await delay(200);
+    expect(first.faux.state.callCount).toBe(0);
+    await first.close();
+    const { session, faux } = await start(30, manager);
+    await session.reload();
+    await delay(200);
+    expect(faux.state.callCount).toBe(0);
+    let request = "";
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context.messages);
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await session.prompt("Continue");
+    const text = result === "worker lost" ? result : "exit " + result;
+    expect(request.split("Background #1: " + text)).toHaveLength(2);
+    expect(request).not.toContain("Background #2");
+    expect(faux.state.callCount).toBe(1);
+  },
+);
+
+it("tells the user and the agent once when a job folder disappeared while Pi was closed", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) rmSync(dir, { recursive: true });
+  const first = await start(30, manager);
+  expect(first.notices).toHaveLength(1);
+  expect(first.notices[0]).toContain("#1: job folder missing, status unknown");
+  await delay(200);
+  expect(first.faux.state.callCount).toBe(0);
+  await first.close();
+  const { session, faux, notices } = await start(30, manager);
+  await session.reload();
+  await delay(200);
+  expect(notices).toEqual([]);
+  expect(faux.state.callCount).toBe(0);
+  let request = "";
+  faux.setResponses([
+    (context) => {
+      request = JSON.stringify(context.messages);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await session.prompt("Continue");
+  expect(request.split("Background #1: job folder missing, status unknown")).toHaveLength(2);
+  expect(request).toContain("Check command effects before retrying");
+  expect(faux.state.callCount).toBe(1);
+});
+
+it.each(["from a parent session", "already delivered"])(
+  "stays silent about a missing job folder %s",
+  async (origin) => {
+    const saved = savedJobs(1);
+    let { manager } = saved;
+    if (origin === "from a parent session") manager = SessionManager.inMemory(import.meta.dirname);
+    for (const dir of saved.dirs) {
+      if (manager === saved.manager) manager.appendCustomEntry("pi-hl-background-reported", dir);
+      else manager.appendCustomEntry("pi-hl-background", dir);
+      rmSync(dir, { recursive: true });
+    }
+    const { session, notices } = await start(30, manager);
+    await delay(200);
+    expect(notices).toEqual([]);
+    expect(session.messages).toEqual([]);
+  },
+);
+
+it("stays silent on resume about a job removed through /bg", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const first = await start(30, manager);
+  for (const dir of dirs) publishResult(dir, "0");
+  first.choices.push("#1 exit 0", "Remove", "yes");
+  await first.session.prompt("/bg");
+  expect(dirs.some((dir) => existsSync(dir))).toBe(false);
+  await first.close();
+  const { session, notices } = await start(30, manager);
+  await delay(200);
+  expect(notices).toEqual([]);
+  expect(JSON.stringify(session.messages)).not.toContain("job folder missing");
+});
+
+it("tells once about a job folder opened to other users, without reading it", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "result"), "0");
+    chmodSync(dir, 0o755);
+  }
+  const told = "#1: job folder not trusted, status unknown";
+  const first = await start(30, manager);
+  expect(first.notices).toHaveLength(1);
+  expect(first.notices[0]).toContain(told);
+  expect(JSON.stringify(first.session.messages).split(told)).toHaveLength(2);
+  expect(await first.call("background", { id: 1 })).not.toContain("output-1");
+  await first.close();
+  const { session, notices } = await start(30, manager);
+  expect(notices).toEqual([]);
+  expect(JSON.stringify(session.messages).split(told)).toHaveLength(2);
+});
+
+it.each(["message", "message and its marker"])(
+  "warns the user and tells the agent later when Pi cannot save the resumed %s",
+  async (failing) => {
+    const { manager, dirs } = savedJobs(1);
+    for (const dir of dirs) writeFileSync(resolve(dir, "result"), "7");
+    const full = () => {
+      throw new Error("disk full");
+    };
+    const entry = vi.spyOn(manager, "appendCustomEntry");
+    if (failing !== "message") entry.mockImplementation(full);
+    const message = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(full);
+    const { notices, call, close } = await start(30, manager);
+    entry.mockRestore();
+    message.mockRestore();
+    expect(notices.join("\n")).toContain(
+      "could not save earlier results in the session: message not recorded",
+    );
+    expect(await call("bash", { command: "sleep 1", background: true })).toContain("Background #2");
+    await close();
+    const { session } = await start(30, manager);
+    expect(JSON.stringify(session.messages)).toContain("Background #1: exit 7");
+  },
+);
 
 it("summarizes unread results once on resume and retains uncertainty", async () => {
   const { manager, dirs } = savedJobs(30);
   dirs.forEach((dir, i) => writeFileSync(resolve(dir, "result"), i === 4 ? "worker lost" : "0"));
-  const { session, notices } = await start(30, manager);
+  const { session, notices, faux } = await start(30, manager);
   expect(notices).toHaveLength(1);
   expect(notices[0]).toContain("30");
   expect(notices[0]).toContain("#5: worker lost");
   expect(notices[0]).toContain("/bg");
   await session.reload();
   expect(notices).toHaveLength(1);
-  expect(session.messages).toHaveLength(0);
+  expect(session.messages).toHaveLength(1);
+  expect(JSON.stringify(session.messages).match(/Background #/g)).toHaveLength(30);
+  expect(faux.state.callCount).toBe(0);
 });
 
 it.each(["resume", "live"])(

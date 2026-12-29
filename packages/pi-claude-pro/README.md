@@ -23,7 +23,7 @@ No Anthropic API key. No Claude Code install. No extra npm dependencies: it uses
 
 ## Quick start
 
-You need Pi 1.10.0, Node.js 22.19 or later, and a Claude Pro, Max or Ultra subscription.
+You need Pi 1.12.0, Node.js 22.19 or later, and a Claude Pro, Max or Ultra subscription.
 
 1. Install the package with the command above.
 2. Start Pi.
@@ -83,7 +83,7 @@ Set the options under the `claude-pro` key of `~/.pi/agent/settings.json`, or of
 
 - **Unofficial.** Anthropic does not support this package. Using a subscription outside Claude Code can break the Anthropic Consumer Terms. You accept this risk.
 - **Server contract.** Requests work only while Anthropic accepts the Claude Code identity that this package sends. Anthropic does not publish this contract and can change it at any time. The offline tests cannot detect such a change. `check:live` tests the current contract; see [CONTRIBUTING.md](https://github.com/HugoLopes45/pi-extensions/blob/main/CONTRIBUTING.md).
-- **Pi version.** Only Pi 1.10.0 is supported.
+- **Pi version.** Only Pi 1.12.0 is supported.
 
 ## Troubleshooting
 

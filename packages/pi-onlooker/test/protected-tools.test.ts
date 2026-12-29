@@ -99,19 +99,65 @@ describe("protected read tools", () => {
     },
   );
 
-  it("refuses a Unicode-space path whose SDK spelling points outside the project", async () => {
-    await writeFile(join(root, "safe\u00a0name.ts"), "safe decoy");
-    await symlink(join(base, "outside", "leak.ts"), join(root, "safe name.ts"));
-    await expect(run("read", { path: "safe\u00a0name.ts" })).rejects.toThrow(
-      /Onlooker cannot read/,
-    );
-  });
+  /** A name as written, and the plain name that a rewrite of it would open instead. */
+  const spellings = [
+    ["@", (name: string) => [`@${name}`, name]],
+    ["U+00A0", (name: string) => [`${name}\u00a0x`, `${name} x`]],
+    ["U+3000", (name: string) => [`${name}\u3000x`, `${name} x`]],
+  ] as const;
 
-  it.each(["grep", "find", "ls"])("%s refuses Unicode-space directory collisions", async (name) => {
-    const path = `${name}\u00a0dir`;
-    await mkdir(join(root, path));
-    await symlink(join(base, "outside"), join(root, `${name} dir`));
-    await expect(run(name, { path, pattern: "needle" })).rejects.toThrow(/Onlooker cannot read/);
+  describe.each(spellings)("with a name containing %s", (_label, spell) => {
+    const isolated = () => mkdtemp(join(base, "spelling-"));
+
+    it("read opens the file as written, not its plain sibling outside the project", async () => {
+      const project = await isolated();
+      const [path = "", plain = ""] = spell("name");
+      await writeFile(join(project, path), "as written");
+      await symlink(join(base, "outside", "leak.ts"), join(project, plain));
+      expect(await run("read", { path }, project)).toBe("as written");
+    });
+
+    it.each(["read", "grep", "find", "ls"])("%s uses the directory as written", async (name) => {
+      const project = await isolated();
+      const [path = "", plain = ""] = spell("dir");
+      await mkdir(join(project, path));
+      await mkdir(join(project, plain));
+      await writeFile(join(project, path, "written.ts"), "needle written");
+      await writeFile(join(project, plain, "plain.ts"), "needle plain");
+      const args =
+        name === "read" ? { path: join(path, "written.ts") } : { path, pattern: "needle" };
+      const output = await run(name, name === "find" ? { path, pattern: "*.ts" } : args, project);
+      expect(output).toContain("written");
+      expect(output).not.toContain("plain");
+    });
+
+    it.each(["read", "grep"])("%s refuses links to forbidden files", async (name) => {
+      const project = await isolated();
+      const [outside = "", plainOutside = ""] = spell("outside");
+      const [denied = "", plainDenied = ""] = spell("denied");
+      await writeFile(join(project, ".env"), "needle SECRET-ENV");
+      await symlink(join(base, "outside", "leak.ts"), join(project, outside));
+      await symlink(join(project, ".env"), join(project, denied));
+      for (const plain of [plainOutside, plainDenied])
+        await writeFile(join(project, plain), "needle safe");
+      for (const path of [outside, denied])
+        await expect(run(name, { path, pattern: "needle" }, project)).rejects.toThrow(
+          /Onlooker cannot read/,
+        );
+    });
+
+    it.each(["read", "grep", "find", "ls"])(
+      "%s refuses a missing path beside a forbidden plain sibling",
+      async (name) => {
+        const project = await isolated();
+        const [path = "", plain = ""] = spell("missing");
+        const target = name === "read" ? join(base, "outside", "leak.ts") : join(base, "outside");
+        await symlink(target, join(project, plain));
+        await expect(run(name, { path, pattern: "needle" }, project)).rejects.toThrow(
+          /Onlooker cannot read/,
+        );
+      },
+    );
   });
 
   it("read source code named like a secret", async () => {

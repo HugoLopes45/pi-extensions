@@ -33,6 +33,9 @@ const QUOTA =
   /insufficient_quota|quota exceeded|usage limit|out of extra usage|(?:hour|daily|weekly|monthly)(?: \w+)? limit reached|allowance reached|reached (?:your monthly|today's) .*?(?:allowance|limit)|credit balance is too low|out of budget|billing_error|UsageLimitError|key limit exceeded|"code"\s*:\s*"?1308(?!\d)/i;
 // A moderation refusal quotes the refused prompt: it must neither switch nor be read for reasons.
 const MODERATED = /"flagged_input"/;
+// Claude's output broke a tool's schema. Pi asks the same model again, with strict mode off for the
+// tools that only prefer it. A tool that requires strict mode keeps it, so it can fail again.
+const SCHEMA_BROKEN = /\(schema_enforcement_failed\)/;
 const OAUTH_FAILED = /OAuth (?:refresh|auth derivation) failed/i;
 // Only the provider's own error code: any other 404 is more likely a wrong base URL.
 const MODEL_NOT_FOUND =
@@ -118,7 +121,7 @@ export function classify(
 ): Reason | undefined {
   if (message.stopReason !== "error" || isContextOverflow(message, contextWindow)) return undefined;
   const text = message.errorMessage ?? "";
-  if (MODERATED.test(text)) return undefined;
+  if (MODERATED.test(text) || SCHEMA_BROKEN.test(text)) return undefined;
   return lastingReason(response, text) ?? briefReason(message, response, text);
 }
 

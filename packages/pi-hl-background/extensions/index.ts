@@ -20,6 +20,7 @@ import {
   tail,
   foreground,
   owned,
+  unusable,
   stop,
   type Options,
 } from "../src/job.js";
@@ -162,7 +163,10 @@ export default function background(pi: ExtensionAPI) {
       const data = typeof entry.data === "string" ? { dir: entry.data } : entry.data;
       const id = jobs.push(undefined);
       try {
-        if (!Value.Check(savedJob, data) || !owned(data.dir, session)) continue;
+        if (!Value.Check(savedJob, data)) continue;
+        const reason = unusable(data.dir, session);
+        if (reason) observer.unusable(data.dir, id, reason);
+        if (!owned(data.dir, session)) continue;
         jobs[id - 1] = data;
         observer.track(data.dir, id, undefined, data.label);
       } catch (error) {

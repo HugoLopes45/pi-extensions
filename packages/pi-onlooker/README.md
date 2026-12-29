@@ -39,7 +39,7 @@ The agent reads it at its next step and corrects its work. You do nothing.
 
 ## Quick start
 
-You need Pi 1.10.0 and Node.js 22.19 or later.
+You need Pi 1.12.0 and Node.js 22.19 or later.
 
 1. Install the package with the command above.
 2. In Pi, run `/onlooker on --global`. The Onlooker stays off until you turn it on.
@@ -127,7 +127,7 @@ A failed tool call starts a Review at once, whatever the value.
 
 ### `ONLOOKER.md`
 
-Write what the Onlooker should watch for in an `ONLOOKER.md` file. The agent never sees it. The Onlooker reads `~/.pi/agent/ONLOOKER.md`, then `ONLOOKER.md` and `.pi/ONLOOKER.md` in each folder from the git root (or your home folder) down to the working folder. All files apply, in that order. Project guidance files and their `.pi` directories must not be symlinks; such links stop session creation. The Onlooker already judges the agent against the agent's own `AGENTS.md` files, so do not copy them here.
+Write what the Onlooker should watch for in an `ONLOOKER.md` file. The agent never sees it. The Onlooker reads `~/.pi/agent/ONLOOKER.md`, then `ONLOOKER.md` and `.pi/ONLOOKER.md` in each folder from the git root (or your home folder) down to the working folder. All files apply, in that order. Project guidance files and their `.pi` directories must not be symlinks, and the files must not have hard links; such links stop session creation. The Onlooker already judges the agent against the agent's own `AGENTS.md` files, so do not copy them here.
 
 ## Limits
 
@@ -136,13 +136,16 @@ Write what the Onlooker should watch for in an `ONLOOKER.md` file. The agent nev
 
 ### Cost
 
-Each Review can make several paid requests to the Onlooker model. Each request resends its active private history; cache savings depend on the provider. Seed and compaction budgets are estimates, not spending caps. To pay less: `reviewEvery: "request"`, a cheaper `model`, or a lower `thinkingLevel`. `/onlooker status` shows, separately for Reviews, consultations and compactions: model calls, input, cache and output tokens, cost and time. It also counts the observed messages the Onlooker did not see in full.
+Each Review can make several paid requests to the Onlooker model. Each request resends its active private history; cache savings depend on the provider. Seed and compaction budgets are estimates, not spending caps. To pay less: `reviewEvery: "request"`, a cheaper `model`, or a lower `thinkingLevel`. `/onlooker status` shows, separately for Reviews, consultations and compactions: model calls, input, cache and output tokens, cost and time. It also counts the observed messages the Onlooker did not see in full. Pi's footer and `/session` totals include this spending, and the refreshes of the Onlooker's prompt cache that Pi records. Pi does not record a refresh that fails, is cancelled, or is still running when the Onlooker's history is compacted, even if the provider bills it.
 
 ### Privacy and access
 
 - It cannot edit files, run commands or use the network.
 - The Onlooker runs in its own private Pi session, with the agent's providers and credentials. That session loads no other extension, skill or context file.
-- Its tools can only read: `read`, `grep`, `find`, `ls`. They see the project folder, but cannot read the observed session journal, even inside that folder. They refuse known secret filenames such as `.env`, private keys, credentials and `.git`. Paths containing Unicode spaces that Pi rewrites are rejected.
+- Its tools can only read: `read`, `grep`, `find`, `ls`. They see the project folder, but cannot read the observed session journal, even inside that folder. They refuse known secret filenames such as `.env`, private keys, credentials and `.git`. They open a path exactly as written, and refuse one that does not exist.
+- They refuse a file with several hard links, because another of its names can be a secret one. A folder search skips such files without saying so. Some package managers hard-link `node_modules`; the Onlooker cannot read those dependencies.
+- They read text from the open file that they checked, so replacing a path once during a read does not expose another file's text. On macOS or Linux without `/dev/fd`, they read an image as text. Repeated replacements timed to each check are not covered.
+- This is not a sandbox. The tools recognize secrets by name, not by content: a secret copied into an ordinary file stays readable. A search runs on denied files too; their lines are removed, but the match limit can show that hidden matches exist.
 - The extension itself runs with Pi's permissions. Install it only if you trust it.
 
 ## Troubleshooting

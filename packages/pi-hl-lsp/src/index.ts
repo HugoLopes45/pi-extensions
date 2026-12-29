@@ -1,14 +1,17 @@
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  createReadTool,
   isEditToolResult,
   isToolCallEventType,
   isWriteToolResult,
   type ExtensionAPI,
   type ExtensionContext,
+  type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { errorText } from "pi-hl-utils/errors";
 import { layeredSettingsSession, type LayeredSettingScope } from "pi-hl-utils/layered-settings";
@@ -64,23 +67,70 @@ const diagnosticsInput = Type.Object({
 // Edit and write inputs come from the model, so the path is checked before use.
 const editedFile = Type.Object({ path: file });
 
-// Pi's native path resolver is private. Resolve ".." before routing follows a symlinked cwd.
-function mutationPath(pi: ExtensionAPI, cwd: string, tool: string, input: unknown) {
-  if (!Value.Check(editedFile, input)) return;
-  if (pi.getAllTools().find((item) => item.name === tool)?.sourceInfo.source !== "builtin")
-    return resolve(cwd, input.path);
-  return nativePath(cwd, input.path);
+const isBuiltin = (pi: ExtensionAPI, tool: string) =>
+  pi.getAllTools().find((item) => item.name === tool)?.sourceInfo.source === "builtin";
+
+/** What a call was about to change, and the errors known before it. */
+type PendingEdit = EditBaseline & { path: string | undefined };
+
+/** The file that a call is about to change, or undefined when Pi's edit would find none. */
+async function plannedPath(pi: ExtensionAPI, ctx: ExtensionContext, tool: string, path: string) {
+  if (!isBuiltin(pi, tool)) return resolve(ctx.cwd, path);
+  return tool === "edit" ? editTarget(ctx, path) : nativePath(ctx.cwd, path);
 }
 
-function nativePath(cwd: string, raw: string) {
-  const path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
+/** The file that a successful call changed, or undefined when the result does not say. */
+function changedPath(
+  pi: ExtensionAPI,
+  cwd: string,
+  tool: string,
+  path: string,
+  content: ToolResultEvent["content"],
+) {
+  if (!isBuiltin(pi, tool)) return resolve(cwd, path);
+  if (tool !== "edit") return nativePath(cwd, path);
+  const [first] = content;
+  // Pi's edit may open another spelling of the path. Its result names the one it changed.
+  const shown =
+    first?.type === "text" &&
+    /^Successfully replaced \d+ block\(s\) in (.+)\.$/su.exec(first.text)?.[1];
+  return shown ? nativePath(cwd, shown) : undefined;
+}
+
+/**
+ * The file that Pi's edit would open now. Pi's lookup is private, but its read tool shares it:
+ * let that tool look, and stop it before it reads.
+ */
+async function editTarget(ctx: ExtensionContext, path: string): Promise<string | undefined> {
+  let target: string | undefined;
+  const stop = () => Promise.reject(new Error("Lookup only"));
+  const lookup = createReadTool(ctx.cwd, {
+    operations: {
+      access: async (candidate) => {
+        await lstat(candidate);
+        target = candidate;
+        return stop();
+      },
+      readFile: stop,
+    },
+  });
+  // Every lookup ends in a rejection. When no file was found, the edit itself reports why.
+  await lookup.execute("", { path }, ctx.signal).catch(() => undefined);
+  return target;
+}
+
+// Pi's native path resolver is private. Resolve ".." before routing follows a symlinked cwd.
+function nativePath(cwd: string, path: string) {
   if (path.startsWith("file://")) return resolve(fileURLToPath(path));
   if (path === "~") return homedir();
   if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\")))
     return join(homedir(), path.slice(2));
   if (process.platform === "win32" && !path.includes("\\")) {
     const drive = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/u;
-    if (drive.test(path)) return resolve(path.replace(drive, "$1:/$2"));
+    // Pi writes the drive in upper case, and an edit's two paths are compared as text.
+    const upper = (_path: string, letter: string, rest = "") => `${letter.toUpperCase()}:/${rest}`;
+    const shellPath = path.replace(drive, upper);
+    if (shellPath !== path) return resolve(shellPath);
   }
   return isAbsolute(path) ? resolve(path) : resolve(cwd, path);
 }
@@ -372,7 +422,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
   let name = "HL LSP";
   let issue: string | undefined;
   let epoch = 0;
-  const edits = new Map<string, EditBaseline>();
+  const edits = new Map<string, PendingEdit>();
   const reported = new Map<string, EditCheck>();
 
   function status() {
@@ -438,7 +488,7 @@ export default function hlLsp(pi: ExtensionAPI): void {
   });
 
   // A sibling can break a caller omitted from its own scan, even if the two lists are disjoint.
-  function rememberEdit(id: string, batch: EditBaseline) {
+  function rememberEdit(id: string, batch: PendingEdit) {
     if (edits.size) {
       for (const prior of batch.files) prior.correlated = false;
       for (const pending of edits.values())
@@ -450,28 +500,39 @@ export default function hlLsp(pi: ExtensionAPI): void {
   pi.on("tool_call", async (event, ctx) => {
     if (!isToolCallEventType("edit", event) && !isToolCallEventType("write", event)) return;
     const current = controller;
-    const path = mutationPath(pi, ctx.cwd, event.toolName, event.input);
-    if (!current || !path) return;
+    if (!current || !Value.Check(editedFile, event.input)) return;
+    const path = await plannedPath(pi, ctx, event.toolName, event.input.path);
     const deadline = postEditDeadline(ctx.signal);
-    const batch = await current
-      .beforeEdit(path, event.input, deadline, CHECKED_FILES_LIMIT)
-      .catch((error: unknown): EditBaseline => {
-        const reason = deadline.aborted
-          ? "timeout"
-          : bounded(errorText(error), { maxBytes: 512, maxLines: 1 }).content;
-        return {
-          files: [],
-          notes: [`hl-lsp: pre-edit check incomplete: ${reason}`],
-        };
-      });
+    const batch =
+      path &&
+      (await current
+        .beforeEdit(path, event.input, deadline, CHECKED_FILES_LIMIT)
+        .catch((error: unknown): EditBaseline => {
+          const reason = deadline.aborted
+            ? "timeout"
+            : bounded(errorText(error), { maxBytes: 512, maxLines: 1 }).content;
+          return {
+            files: [],
+            notes: [`hl-lsp: pre-edit check incomplete: ${reason}`],
+          };
+        }));
     if (current !== controller || ctx.signal?.aborted) return;
-    rememberEdit(event.toolCallId, batch ?? { files: [], notes: [] });
+    rememberEdit(event.toolCallId, {
+      path,
+      ...(batch || { files: [], notes: [] }),
+    });
   });
   // Pi skips tool_result for blocked and cancelled calls.
   pi.on("tool_execution_end", (event) => {
     edits.delete(event.toolCallId);
     if (!edits.size) reported.clear();
   });
+
+  // A sibling call can make Pi's edit find another file than before: that baseline is not its own.
+  function baselineOf(callId: string, file: string): EditBaseline {
+    const pending = edits.get(callId);
+    return pending?.path === file ? pending : { files: [], notes: [] };
+  }
 
   // Formatting runs before the new-error check, so the reported errors describe the final text.
   async function postEditNotes(
@@ -480,14 +541,14 @@ export default function hlLsp(pi: ExtensionAPI): void {
     file: string,
     callId: string,
   ): Promise<string[]> {
-    const batch = edits.get(callId);
+    const batch = baselineOf(callId, file);
     const lines: (string | undefined)[] = [];
     try {
       // Let Pi finish already queued sibling writes. Never hold its queue while formatting.
       if (edits.size > 1) await queued([file], postEditDeadline(signal), () => Promise.resolve());
       lines.push(await formatLine(current, cwd, file, signal));
       const deadline = postEditDeadline(signal);
-      const results = batch?.files.length
+      const results = batch.files.length
         ? await current.afterEdit(file, deadline, batch)
         : [{ file, check: await current.newErrors(file, deadline, false) }];
       for (const result of results) {
@@ -503,15 +564,18 @@ export default function hlLsp(pi: ExtensionAPI): void {
         editCheckLine({ outcome: "unchecked", reason: errorText(error) }, displayPath(cwd, file)),
       );
     }
-    lines.push(...(batch?.notes ?? []));
+    lines.push(...batch.notes);
     return lines.filter((line) => line !== undefined);
   }
   pi.on("tool_result", async (event, ctx) => {
     if (event.isError || !(isEditToolResult(event) || isWriteToolResult(event))) return;
     const current = controller;
-    const path = mutationPath(pi, ctx.cwd, event.toolName, event.input);
-    if (!current || !path) return;
-    const notes = await postEditNotes(current, ctx, path, event.toolCallId);
+    if (!current || !Value.Check(editedFile, event.input)) return;
+    const { path: written } = event.input;
+    const path = changedPath(pi, ctx.cwd, event.toolName, written, event.content);
+    const notes = path
+      ? await postEditNotes(current, ctx, path, event.toolCallId)
+      : [`hl-lsp: ${written} was not checked: the result does not name the edited file`];
     if (notes.length === 0) return;
     return {
       content: [...event.content, ...notes.map((text) => ({ type: "text" as const, text }))],
