@@ -226,13 +226,22 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       wake,
     };
   }
-  function flush() {
+  function flush(restoring = false) {
     reconcile();
     // A follow-up already queued in Pi cannot be withdrawn when the agent reads a job.
     if (running || !notices.size) return;
     const { entry, wake } = message();
+    const before = ctx.sessionManager.getEntries().length;
     pi.sendMessage(entry, { triggerTurn: wake, deliverAs: "followUp" });
+    // Pi reports a failed save as an extension error, not to this caller.
+    if (restoring && !savedSince(before)) throw new Error("message not recorded");
     for (const dir of notices.keys()) seen(dir);
+  }
+  function savedSince(count: number) {
+    return ctx.sessionManager
+      .getEntries()
+      .slice(count)
+      .some((entry) => entry.type === "custom_message" && entry.customType === key);
   }
   function beforeSettle(event: AgentBeforeSettleEvent) {
     if (event.outcome !== "completed") {
@@ -290,8 +299,12 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       recoverWorker(dir);
       const result = status(dir);
       if (result !== "running") {
-        if (result !== "stopped") resumed.push({ id, result });
-        seen(dir);
+        if (result === "stopped") {
+          seen(dir);
+          return;
+        }
+        resumed.push({ id, result });
+        notices.set(dir, { id, result, wake: undefined });
         return;
       }
     }
@@ -320,8 +333,28 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     unavailable(id: number, cause: string) {
       resumed.push(failure(id, cause));
     },
+    unusable(dir: string, id: number, reason: string) {
+      if (delivered.has(dir)) return;
+      const result =
+        "job folder " + reason + ", status unknown. Check command effects before retrying";
+      resumed.push({ id, result });
+      notices.set(dir, { id, result, wake: undefined });
+    },
     finishRestore() {
       summarize(resumed.splice(0), true);
+      // The agent may still be waiting for these jobs. Tell it before the next prompt, without a new turn.
+      try {
+        flush(true);
+      } catch (error) {
+        // Unmarked jobs are told again on the next resume. A later flush could throw outside any handler.
+        notices.clear();
+        ctx.ui.notify(
+          "Background could not save earlier results in the session: " +
+            errorText(error) +
+            ". It retries when you reopen the session.",
+          "warning",
+        );
+      }
     },
     revision: () => revision,
     invalidate() {

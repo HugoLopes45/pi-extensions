@@ -114,11 +114,19 @@ export function supervisor() {
 function prefix(session: string) {
   return "/tmp/hl-bg-" + createHash("sha256").update(session).digest("hex").slice(0, 16) + "-";
 }
-export function owned(dir: string, session: string) {
+function belongs(dir: string, session: string) {
   const base = prefix(session);
-  if (!dir.startsWith(base) || !/^[a-zA-Z0-9]{6}$/.test(dir.slice(base.length))) return false;
+  return dir.startsWith(base) && /^[a-zA-Z0-9]{6}$/.test(dir.slice(base.length));
+}
+export function owned(dir: string, session: string) {
+  if (!belongs(dir, session)) return false;
   const info = lstatSync(dir, { throwIfNoEntry: false });
   return info?.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0;
+}
+/** Why a job of this session cannot be read: its folder is gone, or no longer private to this user. */
+export function unusable(dir: string, session: string) {
+  if (!belongs(dir, session) || owned(dir, session)) return;
+  return lstatSync(dir, { throwIfNoEntry: false }) ? "not trusted" : "missing";
 }
 
 export function stop(dir: string) {
