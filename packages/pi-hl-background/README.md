@@ -56,7 +56,7 @@ A priority message (steer) moves pending direct Bash calls to the background so 
 
 While Pi works, Background holds completed results until the agent would otherwise finish. Pi receives one hidden summary of unread results at that point. Reading a finished job with the agent tool removes it from the summary. Opening `/bg` yourself does not. A later result can still trigger another model request, including a billable one.
 
-You get one alert for failures or uncertain results accumulated during a run. Idle completions are grouped over 100 ms. Use `/bg` for details. A correction, branch change or cancellation prevents old jobs from waking the agent. An editor draft or queued message also takes priority. Restored and stopped jobs never request a new turn. Open the same saved session to recover jobs and see one summary of unreported results. The widget shows up to two jobs and prioritizes a job silent for ten minutes. Short terminals show IDs and percentages as space permits. The widget disappears when no jobs run.
+You get one alert for failures or uncertain results accumulated during a run. Idle completions are grouped over 100 ms. Use `/bg` for details. A correction, branch change or cancellation prevents old jobs from waking the agent. An editor draft or queued message also takes priority. Restored and stopped jobs never request a new turn. Open the same saved session to recover jobs and see one summary of unreported results. The agent receives those results once, with your next prompt. If a job's folder is gone or no longer private to you, you and the agent are told once that its status is unknown. If its status cannot be determined because its files are unreadable, only you are told, each time you reopen the session. The widget shows up to two jobs and prioritizes a job silent for ten minutes. Short terminals show IDs and percentages as space permits. The widget disappears when no jobs run.
 
 ## Settings
 
@@ -76,6 +76,7 @@ A Bash timeout still applies from launch. For example, a 2400-second timeout doe
 - Job output stays in private `/tmp/hl-bg-*` directories. Logs can contain sensitive data. Each log retains the first 16 MiB and, on overflow, a truncation marker and up to 3800 trailing bytes at completion. This limit does not apply to files the command writes. Remove old logs through `/bg`. The operating system can remove them. Jobs do not survive a reboot.
 - On resume, a missing worker process without a recorded exit yields `worker lost` and frees its job slot. The command may still be running. Inspect its effects before retrying. Older jobs without worker metadata and reused process IDs can still appear running.
 - File watchers report output, completion, and stop requests at once. They can lose events, so each running command is also rechecked every second. Redrawing the widget never reads logs. A silent job is not necessarily stuck. Progress requires percentage output. A silent download such as `curl -s` cannot provide an estimate.
+- Open a saved session in one Pi process at a time. Two processes on the same session can report the same results twice.
 - This extension is intended for interactive Pi sessions. SDK hosts must emit `session_shutdown` before disposing a session.
 
 ## Contributing
