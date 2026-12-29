@@ -896,7 +896,10 @@ describe("a cancelled request", () => {
     // Pi itself may start the agent's next call with the cancelled signal.
     expect(calls.filter((kind) => kind !== "agent")).toEqual(["note"]);
     const added = session.sessionManager.getBranch().slice(entries);
-    expect(added.filter(({ type }) => type !== "message")).toEqual([]);
+    // The stopped note was still paid for: its cost is the only thing it leaves.
+    expect(added.filter(({ type }) => type !== "message")).toEqual([
+      expect.objectContaining({ type: "usage", kind: "context-kit" }),
+    ]);
     expect(notices).toEqual([]);
   });
 
@@ -962,7 +965,10 @@ describe("a cancelled request", () => {
     await session.abort();
     await run;
     const added = session.sessionManager.getBranch().slice(entries);
-    expect(added.filter(({ type }) => type !== "message")).toEqual([]);
+    // The stopped summary was still paid for: its cost is the only thing it leaves.
+    expect(added.filter(({ type }) => type !== "message")).toEqual([
+      expect.objectContaining({ type: "usage", kind: "context-kit" }),
+    ]);
     expect(notices).toEqual([]);
 
     await session.prompt("Go on");
