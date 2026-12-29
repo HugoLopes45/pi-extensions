@@ -563,6 +563,19 @@ it(
   },
 );
 
+it("reports a job whose folder disappears and frees its slot", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const [dir] = dirs;
+  if (!dir) throw new Error("Missing job");
+  const { notices, call, widget } = await start(30, manager, 1);
+  expect(widget(80).join(" ")).toContain("1 running");
+  renameSync(dir, dir + "-gone");
+  await expect.poll(() => notices, { timeout: 3000 }).toHaveLength(1);
+  expect(notices[0]).toContain("#1: monitoring lost: ENOENT");
+  expect(widget(80)).toEqual([]);
+  expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
 it("keeps a silent job and the newest job identifiable in a short terminal", async () => {
   const { manager, dirs } = savedJobs(3);
   dirs.forEach((dir, index) => {

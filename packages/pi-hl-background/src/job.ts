@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { getPackageDir, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { errorCode } from "pi-hl-utils/errors";
+import { isRecord } from "pi-hl-utils/record";
 
 export type Options = Parameters<BashOperations["exec"]>[2];
 
@@ -31,6 +32,9 @@ export type Launch = {
   shellPath: string | undefined;
 };
 
+/** Jobs that ended without a result, in a folder where even the loss could not be written. */
+const unrecorded = new Set<string>();
+
 function launch() {
   const child = fork(new URL("./worker.mjs", import.meta.url), [getPackageDir()], {
     detached: true,
@@ -38,8 +42,12 @@ function launch() {
     execArgv: [],
   });
   const active = new Set<string>();
-  child.on("message", (dir) => {
-    if (typeof dir === "string") active.delete(dir);
+  child.on("message", (ended) => {
+    const failed = isRecord(ended) ? ended["unrecorded"] : undefined;
+    const dir = failed ?? ended;
+    if (typeof dir !== "string") return;
+    active.delete(dir);
+    if (failed && existsSync(dir)) unrecorded.add(dir);
   });
   const ready = Promise.withResolvers<void>();
   const deadline = setTimeout(() => {
@@ -57,7 +65,13 @@ function launch() {
     clearTimeout(deadline);
     ready.reject(new Error("Cannot start the Pi Bash worker"));
     for (const dir of active) {
-      if (existsSync(dir) && !existsSync(join(dir, "result"))) recordLoss(dir);
+      if (!existsSync(dir) || existsSync(join(dir, "result"))) continue;
+      try {
+        recordLoss(dir);
+      } catch {
+        // An error here would end Pi and leave the other jobs without a status.
+        unrecorded.add(dir);
+      }
     }
   });
   return { child, active, ready: ready.promise };
@@ -178,6 +192,8 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
         opts.onData(Buffer.from(buffer.subarray(0, count)));
       }
       if (code !== undefined) resolve(code);
+      else if (!existsSync(dir))
+        throw new Error("Job folder removed. Command status unknown; inspect before retrying.");
     } catch (error) {
       reject(error);
     }
@@ -204,10 +220,12 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
     .then(async (code) => {
       if (code === undefined && !opts.signal?.aborted) return undefined;
       const finished = await promise;
-      clean(dir);
+      cleanFinished(dir);
       if (finished === "stopped" || opts.signal?.aborted) throw new Error("aborted");
       if (finished === "worker lost")
-        throw new Error("Pi Bash worker exited. Command status unknown; inspect before retrying.");
+        throw new Error(
+          "Command result not recorded. Command status unknown; inspect before retrying.",
+        );
       if (finished === "timeout") throw new Error("timeout:" + opts.timeout);
       return finished;
     })
@@ -216,6 +234,15 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
       closeSync(fd);
       opts.signal?.removeEventListener("abort", cancel);
     });
+}
+
+function cleanFinished(dir: string) {
+  try {
+    clean(dir);
+  } catch (error) {
+    // The folder that refused the result can refuse its removal too. Report the lost result.
+    if (!unrecorded.has(dir)) throw error;
+  }
 }
 
 export function clean(dir: string) {
@@ -273,7 +300,7 @@ function recordLoss(dir: string) {
 
 function result(dir: string) {
   const path = join(dir, "result");
-  const lost = existsSync(join(dir, "lost"));
+  const lost = unrecorded.has(dir) || existsSync(join(dir, "lost"));
   if (!existsSync(path)) return lost ? "worker lost" : undefined;
   const code = readFileSync(path, "utf8");
   if (code === "stopped" || code === "timeout" || code === "worker lost") return code;
