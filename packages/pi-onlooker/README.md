@@ -144,7 +144,7 @@ Each Review can make several paid requests to the Onlooker model. Each request r
 - The Onlooker runs in its own private Pi session, with the agent's providers and credentials. That session loads no other extension, skill or context file.
 - Its tools can only read: `read`, `grep`, `find`, `ls`. They see the project folder, but cannot read the observed session journal, even inside that folder. They refuse known secret filenames such as `.env`, private keys, credentials and `.git`. They open a path exactly as written, and refuse one that does not exist.
 - They refuse a file with several hard links, because another of its names can be a secret one. A folder search skips such files without saying so. Some package managers hard-link `node_modules`; the Onlooker cannot read those dependencies.
-- They read text from the open file that they checked, so replacing a path once during a read does not expose another file's text. On a system without `/dev/fd`, they read an image as text. Repeated replacements timed to each check are not covered.
+- They read text from the open file that they checked, so replacing a path once during a read does not expose another file's text. On macOS or Linux without `/dev/fd`, they read an image as text. Repeated replacements timed to each check are not covered.
 - This is not a sandbox. The tools recognize secrets by name, not by content: a secret copied into an ordinary file stays readable. A search runs on denied files too; their lines are removed, but the match limit can show that hidden matches exist.
 - The extension itself runs with Pi's permissions. Install it only if you trust it.
 
