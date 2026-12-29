@@ -1,8 +1,18 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
+
+import { isOnlyName, openFlags } from "./opened-file.js";
 
 const fileName = "ONLOOKER.md";
 
@@ -14,6 +24,24 @@ function projectDirs(cwd: string): string[] {
     dirs.unshift(dir);
     if (existsSync(join(dir, ".git")) || dir === home) return dirs;
     if (dirname(dir) === dir) return [cwd];
+  }
+}
+
+/** The text of a project guidance file, read from the same open file that the checks saw. */
+function readProjectGuidance(path: string): string {
+  const refuseLink = () => {
+    if (realpathSync(path) !== path)
+      throw new Error(`Onlooker guidance cannot follow project symlinks: ${path}`);
+  };
+  refuseLink();
+  const file = openSync(path, openFlags);
+  try {
+    refuseLink();
+    if (!isOnlyName(fstatSync(file, { bigint: true }), lstatSync(path, { bigint: true })))
+      throw new Error(`Onlooker guidance must be a regular file without hard links: ${path}`);
+    return readFileSync(file, "utf8");
+  } finally {
+    closeSync(file);
   }
 }
 
@@ -31,11 +59,9 @@ export function onlookerGuidance(cwd: string, agentDir: string): string[] {
   ];
   return candidates
     .filter(({ path }) => existsSync(path))
-    .map(({ path, project }) => {
-      if (project && realpathSync(path) !== path)
-        throw new Error(`Onlooker guidance cannot follow project symlinks: ${path}`);
-      return readFileSync(path, "utf8").trim();
-    })
+    .map(({ path, project }) =>
+      (project ? readProjectGuidance(path) : readFileSync(path, "utf8")).trim(),
+    )
     .filter(Boolean)
     .map((text) => `Especially pay attention to:\n<attention>\n${text}\n</attention>`);
 }

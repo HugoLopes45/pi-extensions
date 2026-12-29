@@ -20,7 +20,7 @@ pi install npm:pi-hl-lsp
 
 ## Quick start
 
-1. Install the package with Pi 1.10.0 and Node.js 22.19 or later.
+1. Install the package with Pi 1.12.0 and Node.js 22.19 or later.
 2. Open a trusted project, run `/hl-lsp-setup`, and select a language server you trust.
 3. Open `/hl-lsp` to review settings. Enable LSP and allow project execution only if you trust the server and project.
 4. Ask Pi for the definition of a symbol in a source file. Use `hl_lsp_status` to inspect the server.
@@ -117,7 +117,7 @@ Servers receive only `HOME` and `PATH` from the environment.
 
 `allowProjectExecution` acknowledges that an approved server may execute project-controlled code. Project trust is also required. This is not a sandbox.
 
-`formatOnWrite` (default `false`) formats the file after a successful edit or write, when its server offers formatting. The server's edits use the same validation as rename. The tool result names the formatted file. For native tools, the extension follows Pi’s path rules. For example, `@index.ts` refers to `index.ts`. Indentation is two spaces, or tabs when the file's first indented line starts with a tab. Formatting can rewrite lines that the model did not change.
+`formatOnWrite` (default `false`) formats the file after a successful edit or write, when its server offers formatting. The server's edits use the same validation as rename. The tool result names the formatted file. Only the file that Pi changed is formatted: `write` uses the path as written, and `edit` may find another spelling of it, such as a macOS screenshot name. Indentation is two spaces, or tabs when the file's first indented line starts with a tab. Formatting can rewrite lines that the model did not change.
 
 `/hl-lsp` opens the shared settings menu. It shows `enabled` and `name`, plus `timeoutMs`, `allowProjectExecution`, and `formatOnWrite` in global scope. Configure servers through `/hl-lsp-setup` or JSON commands, not the menu.
 

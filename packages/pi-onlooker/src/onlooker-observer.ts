@@ -51,6 +51,7 @@ import {
   createOnlookerSession,
   disposeOnlookerSession,
   type OnlookerSessionOptions,
+  type OnlookerUsage,
 } from "./onlooker-session.js";
 import { seedBudget, sessionTokenLimit, type OnlookerConfig } from "./onlooker-settings.js";
 
@@ -61,6 +62,8 @@ export interface OnlookerObserverOptions {
   onError?: (message: string) => void;
   /** Called after `status` state or backlog may have changed. */
   onStateChange?: () => void;
+  /** Called once per billed response of the Onlooker Session, and per completed cache refresh. */
+  onUsage?: (usage: OnlookerUsage) => void;
   /** Overrides of `defaultLimits`; production uses the defaults. */
   limits?: Partial<OnlookerLimits>;
 }
@@ -888,6 +891,13 @@ export class OnlookerObserver {
         config: this.config,
         adviceTool: acceptNullForOptionalArguments(adviceTool),
         signal: operation.cancellation.signal,
+        onUsage: (usage) => {
+          try {
+            this.options.onUsage?.(usage);
+          } catch {
+            // A response that ends after its observed session closed has no session left to record it.
+          }
+        },
         controlExtension: (pi) => {
           let warned: OnlookerOperation | undefined;
           pi.on("turn_start", () => {

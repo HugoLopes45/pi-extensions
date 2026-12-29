@@ -1,6 +1,6 @@
 # Pi Extensions
 
-Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintained by Hugo Lopes for his own work. Each extension installs on its own and targets Pi 1.10.0 only.
+Personal extensions for the [Pi](https://pi.dev) coding agent, built and maintained by Hugo Lopes for his own work. Each extension installs on its own and targets Pi 1.12.0 only.
 
 > **Security:** Pi extensions run with your full system permissions and can execute any code. Install only extensions you trust, and read their source if you can.
 
@@ -22,18 +22,18 @@ The commands below install the latest npm releases, not necessarily the code on 
 
 ### LSP and DAP
 
-The Pi 1.10.0 releases start at `pi-hl-lsp` 2.0.0 and `pi-hl-dap` 1.0.0. Check the version you need before installing:
+The Pi 1.12.0 releases start at `pi-hl-lsp` 3.0.0 and `pi-hl-dap` 2.0.0. Check the version you need before installing:
 
 ```bash
-npm view pi-hl-lsp@2.0.0 version
-npm view pi-hl-dap@1.0.0 version
+npm view pi-hl-lsp@3.0.0 version
+npm view pi-hl-dap@2.0.0 version
 ```
 
 If npm cannot find the requested version, check the [releases](https://github.com/HugoLopes45/pi-extensions/releases) before proceeding. The older 0.x packages do not contain the code documented here. Read the package README for server or adapter setup.
 
 ## Get started
 
-These extensions require Pi **1.10.0** and Node.js **22.19.0 or later**. Check your versions in a terminal:
+These extensions require Pi **1.12.0** and Node.js **22.19.0 or later**. Check your versions in a terminal:
 
 ```bash
 node --version
@@ -43,7 +43,7 @@ pi --version
 If Pi is missing, install the supported version with npm:
 
 ```bash
-npm install --global @earendil-works/pi-coding-agent@1.10.0
+npm install --global @earendil-works/pi-coding-agent@1.12.0
 ```
 
 If you already use another Pi version, avoid replacing it until you have checked your other extensions.
