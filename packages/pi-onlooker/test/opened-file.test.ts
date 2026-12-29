@@ -17,6 +17,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { contentText } from "@earendil-works/pi-ai";
+import {
+  createReadToolDefinition,
+  defineTool,
+  detectSupportedImageMimeTypeFromFile,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { onlookerGuidance } from "../src/onlooker-guidance.js";
@@ -61,8 +67,11 @@ vi.mock("node:fs", async (original) => {
 let base: string;
 let root: string;
 let secret: string;
+/** The observed session journal, for the tests that have one. */
+let journal: string | undefined;
 
 beforeEach(async () => {
+  journal = undefined;
   base = await realpath(await mkdtemp(join(tmpdir(), "onlooker-opened-")));
   root = join(base, "project");
   secret = join(base, "outside", "a.ts");
@@ -78,19 +87,27 @@ afterEach(async () => {
   await rm(base, { recursive: true, force: true });
 });
 
-/** One tool call. `onCheck` runs inside each path check, after the path was resolved. */
-async function run(
+/** One call of the protected tools. `onCheck` runs in each path check, after the path was resolved. */
+function run(
   name: string,
   args: Parameters<typeof toolCall>[1],
   onCheck: (check: number) => void = () => {},
 ) {
   let check = 0;
+  const tools = createProtectedReadTools(root, () => {
+    onCheck(++check);
+    return journal;
+  });
+  return runTools(tools, name, args);
+}
+
+async function runTools(
+  tools: ToolDefinition[],
+  name: string,
+  args: Parameters<typeof toolCall>[1],
+) {
   const h = await createSdkHarness([
     (pi) => {
-      const tools = createProtectedReadTools(root, () => {
-        onCheck(++check);
-        return undefined;
-      });
       for (const tool of tools) pi.registerTool(tool);
     },
   ]);
@@ -129,6 +146,57 @@ describe("a path that changes after its check", () => {
     expect(result).toMatchObject({
       isError: true,
       text: "Onlooker cannot read src/a.ts",
+    });
+  });
+
+  describe("to the observed journal", () => {
+    beforeEach(async () => {
+      await mkdir(join(root, "logs"));
+      journal = join(root, "logs", "a.ts");
+      await writeFile(journal, "needle SECRET\n");
+    });
+    const swapJournalFile = () => {
+      shell("mv", join(root, "src", "a.ts"), join(base, "moved.ts"));
+      shell("ln", "-s", join(root, "logs", "a.ts"), join(root, "src", "a.ts"));
+    };
+    const swapJournalFolder = () => {
+      shell("mv", join(root, "src"), join(base, "moved"));
+      shell("ln", "-s", join(root, "logs"), join(root, "src"));
+    };
+
+    it.each([
+      ["read", "file", swapJournalFile],
+      ["read", "folder", swapJournalFolder],
+      ["grep", "file", swapJournalFile],
+      ["grep", "folder", swapJournalFolder],
+    ])("%s refuses it in a swapped %s", async (name, _kind, swap) => {
+      const result = await run(name, { path: "src/a.ts", pattern: "needle" }, (check) => {
+        if (check === 1) swap();
+      });
+      expect(result).toMatchObject({
+        isError: true,
+        text: "Onlooker cannot read src/a.ts",
+      });
+    });
+
+    it.each([
+      ["file", swapJournalFile],
+      ["folder", swapJournalFolder],
+    ])("grep drops its lines when the %s is swapped before the search", async (_kind, swap) => {
+      hooks.opened = async (file) => {
+        hooks.opened = undefined;
+        const close = file.close.bind(file);
+        file.close = async () => {
+          await close();
+          swap();
+        };
+      };
+      const result = await run("grep", {
+        path: "src/a.ts",
+        pattern: "needle",
+      });
+      expect(await realpath(join(root, "src", "a.ts"))).toBe(journal);
+      expect(result.text).toBe("No permitted results");
     });
   });
 
@@ -228,8 +296,10 @@ describe("hard links", () => {
     for (const name of ["read", "grep"])
       expect(await run(name, { path: "notes.txt", pattern: "needle" })).toMatchObject({
         isError: true,
-        text: "Onlooker cannot read notes.txt",
+        text: "Onlooker cannot read notes.txt: it has several hard links",
       });
+    // A denied name gives no reason.
+    expect((await run("read", { path: ".env" })).text).toBe("Onlooker cannot read .env");
     // The other files stay searchable.
     expect((await run("grep", { pattern: "needle" })).text).toBe("src/a.ts:1: needle safe");
   });
@@ -278,14 +348,57 @@ describe("reading from the open file", () => {
   bmp.writeUInt16LE(1, 26);
   bmp.writeUInt16LE(24, 28);
 
+  const pngBytes = Buffer.from(png, "base64");
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
   it.each([
-    ["png", Buffer.from(png, "base64")],
-    ["gif", Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64")],
-    ["bmp", bmp],
-  ])("attaches a %s image", async (type, bytes) => {
+    ["png", pngBytes, { data: pngBytes.toString("base64") }],
+    ["gif", gif, { data: gif.toString("base64") }],
+    ["bmp", bmp, { mimeType: "image/png" }],
+  ])("attaches a %s image", async (type, bytes, image) => {
     await writeFile(join(root, `image.${type}`), bytes);
     const { content } = await run("read", { path: `image.${type}` });
     expect(content.map((block) => block.type)).toEqual(["text", "image"]);
+    // Detection must not move the position that the content is read from. Pi converts BMP to PNG.
+    expect(content[1]).toMatchObject(image);
+  });
+
+  const chunk = (type: string, data: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([length, Buffer.from(type), data, Buffer.alloc(4)]);
+  };
+  const lateAnimatedPng = Buffer.concat([
+    Buffer.from(png, "base64").subarray(0, 33),
+    chunk("acTL", Buffer.alloc(8)),
+    chunk("tEXt", Buffer.alloc(5_000, "x")),
+    chunk("IDAT", Buffer.from("the end")),
+  ]);
+  const oldBmp = Buffer.alloc(30);
+  oldBmp.write("BM");
+  oldBmp.writeUInt32LE(30, 2);
+  oldBmp.writeUInt32LE(26, 10);
+  oldBmp.writeUInt32LE(12, 14);
+  oldBmp.writeUInt16LE(1, 18);
+  oldBmp.writeUInt16LE(1, 20);
+  oldBmp.writeUInt16LE(1, 22);
+  oldBmp.writeUInt16LE(24, 24);
+
+  it.each([
+    ["an animated PNG with late image data", lateAnimatedPng, null],
+    ["a BMP with the oldest header", oldBmp, "image/bmp"],
+  ])("reads %s as Pi does", async (_name, bytes, type) => {
+    const path = join(root, "image");
+    await writeFile(path, bytes);
+    expect(await detectSupportedImageMimeTypeFromFile(path)).toBe(type);
+    const read = createReadToolDefinition(root);
+    const native = defineTool({
+      ...read,
+      // Pi resolves the path from the session folder, which is not the test's.
+      execute: (id, params, signal, onUpdate, ctx) =>
+        read.execute(id, params, signal, onUpdate, { ...ctx, cwd: root }),
+    });
+    const expected = await runTools([native], "read", { path: "image" });
+    expect(await run("read", { path: "image" })).toEqual(expected);
   });
 
   it("reads text that starts like a BMP file", async () => {
@@ -302,6 +415,21 @@ describe("reading from the open file", () => {
     const expected = "marked.txt:1: needle é";
     expect((await run("grep", { pattern: "needle", path: "marked.txt" })).text).toBe(expected);
     expect((await run("grep", { pattern: "needle" })).text).toContain(expected);
+  });
+
+  it("a single-file search keeps matches around NUL bytes", async () => {
+    await writeFile(join(root, "nul.txt"), "a\0b\nneedle one\nc\0d\nneedle two\n");
+    const { text } = await run("grep", { pattern: "needle", path: "nul.txt" });
+    // The numbers depend on whether ripgrep counts NUL as a line end.
+    expect(text).toMatch(/^nul\.txt:\d+: needle one\nnul\.txt:\d+: needle two$/);
+  });
+
+  it("a folder search never takes the end of a denied file for Pi's notice", async () => {
+    // Long, so that ripgrep reports it after the permitted file.
+    const padding = `${"x".repeat(79)}\n`.repeat(200_000);
+    await writeFile(join(root, ".env\n\n[x"), `${padding}needle SECRET]`);
+    const { text } = await run("grep", { pattern: "needle" });
+    expect(text).toBe("src/a.ts:1: needle safe");
   });
 
   it("a single-file search says when nothing matches", async () => {

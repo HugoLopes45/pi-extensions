@@ -36,12 +36,12 @@ const used = (input: number): AssistantMessage["usage"] => ({
 const records = (session: AgentSession) =>
   session.sessionManager.getEntries().filter((entry) => entry.type === "usage");
 
-/** An observed session with the real extension, whose private responses each cost $5. */
-async function observed(sessionManager?: SessionManager, onlooker: object = {}) {
+/** An observed session with the real extension, whose private responses each cost $5 by default. */
+async function observed(sessionManager?: SessionManager, onlooker: object = {}, cost = 5) {
   const requests: PrivateRequest[] = [];
   globalThis.onlookerObserverTest = longSessionStream({}, requests, {
     ...ok,
-    usage: used(5),
+    usage: used(cost),
   });
   const session = await activeFixture(
     // The extension reads its own key from Pi's settings.
@@ -129,8 +129,39 @@ it("adds a Review and a consultation to Pi's session totals, one record per resp
   expect(requests).toHaveLength(2);
   expect(records(session)).toHaveLength(2);
   expect(session.getSessionStats().cost).toBe(10);
-  // The observed model receives none of it.
-  expect(JSON.stringify(session.messages)).not.toContain('"kind":"onlooker"');
+});
+
+/** The observed model's request after a Review that cost `cost`, without times and folder names. */
+async function requestAfterReview(cost: number) {
+  const { session, requests } = await observed(undefined, {}, cost);
+  await session.prompt("First");
+  await vi.waitFor(() => {
+    expect(requests).toHaveLength(1);
+    expect(records(session)).toHaveLength(cost ? 1 : 0);
+  });
+  const fixture = globalThis.onlookerObserverTest;
+  const sent: string[] = [];
+  globalThis.onlookerObserverTest = {
+    ...fixture,
+    stream(model, context, options) {
+      if (context.tools?.some((tool) => tool.name === "onlooker_ask"))
+        sent.push(
+          JSON.stringify(context, (key, value: unknown) =>
+            key === "timestamp" ? undefined : value,
+          ).replaceAll(/onlooker-observer-\w{6}/g, "folder"),
+        );
+      return fixture.stream(model, context, options);
+    },
+  };
+  await session.prompt("Second");
+  return sent;
+}
+
+it("sends the observed model the same request with and without recorded usage", async () => {
+  const recorded = await requestAfterReview(5);
+  expect(recorded).toHaveLength(1);
+  expect(recorded[0]).toContain("Second");
+  expect(await requestAfterReview(0)).toEqual(recorded);
 });
 
 it("records nothing twice after a reload, a resume or a fork", async () => {
@@ -305,11 +336,13 @@ it("records what Pi spends to keep the Onlooker's cache warm", async () => {
   const refreshes = () => reported.filter(({ usage }) => usage.input === 2);
   await vi.waitFor(() => expect(refreshes().length).toBeGreaterThan(0));
   await observer.dispose();
-  expect(refreshes()).toHaveLength(warmed);
+  // Pi journals only completed refreshes: closing can interrupt the last one.
+  const recorded = refreshes().length;
+  expect([warmed, warmed - 1]).toContain(recorded);
   expect(refreshes()[0]).toEqual({
     provider: "observer-fixture",
     model: "warmed",
     usage: used(2),
   });
-  expect(reported).toHaveLength(warmed + 1);
+  expect(reported).toHaveLength(recorded + 1);
 });

@@ -8,13 +8,14 @@ import {
   createLsToolDefinition,
   createReadToolDefinition,
   defineTool,
+  detectSupportedImageMimeTypeFromFile,
   truncateLine,
   type ReadOperations,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { isMissingFileError } from "pi-hl-utils/errors";
 
-import { isOnlyName, openFlags } from "./opened-file.js";
+import { hasOneName, isNamedFile, openFlags } from "./opened-file.js";
 
 /** Directories whose content is credentials or VCS internals (remote URLs can hold tokens). */
 const deniedDirectories = new Set([".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker"]);
@@ -61,39 +62,22 @@ async function* fileChunks(file: FileHandle): AsyncGenerator<Buffer> {
   }
 }
 
-function isAnimatedPng(ascii: string): boolean {
-  const animation = ascii.indexOf("acTL");
-  return animation >= 0 && animation < ascii.indexOf("IDAT");
+/**
+ * The path Pi's image detection opens. POSIX can name the open file itself, so a path swapped for
+ * a FIFO cannot block it. Windows has no such name: a file swapped in at that moment can reveal
+ * its image type, never its content.
+ */
+function detectionPath(file: FileHandle, real: string): string {
+  return process.platform === "win32" ? real : `/dev/fd/${file.fd}`;
 }
 
-/** A BITMAPINFOHEADER or later, with its one colour plane: text can start with "BM" too. */
-function isBmp(head: Buffer): boolean {
-  if (head.length < 30 || head.toString("latin1", 0, 2) !== "BM") return false;
-  const headerSize = head.readUInt32LE(14);
-  return headerSize >= 40 && headerSize <= 124 && head.readUInt16LE(26) === 1;
-}
-
-/** The image types Pi's read tool attaches. Pi does not export its own detection. */
-function imageMimeType(head: Buffer): string | undefined {
-  const ascii = head.toString("latin1");
-  if (ascii.startsWith("\xff\xd8\xff") && head[3] !== 0xf7) return "image/jpeg";
-  if (ascii.startsWith("\x89PNG\r\n\x1a\n\0\0\0\rIHDR"))
-    return isAnimatedPng(ascii) ? undefined : "image/png";
-  if (/^GIF8[79]a/.test(ascii)) return "image/gif";
-  if (/^RIFF[\s\S]{4}WEBP/.test(ascii)) return "image/webp";
-  return isBmp(head) ? "image/bmp" : undefined;
-}
-
-/** Pi's read operations on one open file: the path was checked, so nothing opens it again. */
-function readOperations(file: FileHandle): ReadOperations {
+/** Pi's read operations on one open file, whose path was checked: its content is never reopened. */
+function readOperations(file: FileHandle, real: string): ReadOperations {
   return {
     access: async () => {},
     readFile: () => file.readFile(),
     createReadStream: () => fileChunks(file),
-    detectImageMimeType: async () => {
-      const { bytesRead, buffer } = await file.read(Buffer.alloc(4100), 0, 4100, 0);
-      return imageMimeType(buffer.subarray(0, bytesRead));
-    },
+    detectImageMimeType: () => detectSupportedImageMimeTypeFromFile(detectionPath(file, real)),
   };
 }
 
@@ -120,11 +104,15 @@ function shownLines(text: string): Map<string, Set<number>> {
   return shown;
 }
 
-/** Keep only requested LF-delimited previews; an unmatched giant line must not be buffered. */
+/**
+ * Keep only requested previews of lines that end at LF, and also at NUL when `nulEnds`. An
+ * unmatched giant line must not be buffered.
+ */
 async function grepSourceLines(
   file: FileHandle,
   positions: Set<number>,
   previewSize: number,
+  nulEnds: boolean,
   signal?: AbortSignal,
 ): Promise<Map<number, string>> {
   const result = new Map<number, string>();
@@ -132,7 +120,8 @@ async function grepSourceLines(
   const last = Math.max(...positions);
   let number = 1;
   let prefix = "";
-  function consumeChunk(text: string): boolean {
+  function consumeChunk(decoded: string): boolean {
+    const text = nulEnds ? decoded.replaceAll("\0", "\n") : decoded;
     let start = 0;
     while (start < text.length) {
       const end = text.indexOf("\n", start);
@@ -156,6 +145,15 @@ async function grepSourceLines(
     result.set(number, truncateLine(text.replace(/\r$/u, "")).text);
   }
   return result;
+}
+
+/**
+ * The result text and Pi's trailing notice. Pi adds one only with result `details`; without them,
+ * that text comes from a file name or content.
+ */
+function splitNotice(text: string, hasNotice: boolean): [body: string, notice: string] {
+  const at = hasNotice ? text.search(/\n\n\[[^\n]*\]$/) : -1;
+  return at < 0 ? [text, ""] : [text.slice(0, at), text.slice(at)];
 }
 
 /**
@@ -197,48 +195,65 @@ export function createProtectedReadTools(
     return canonical;
   }
 
-  /** The open file when its path is permitted and still names it, else undefined. */
-  async function openPermitted(path: string): Promise<FileHandle | undefined> {
+  /**
+   * The open file and its real path when that path is permitted and still names it, else undefined.
+   * `onHardLinks` is called when only its other names prevent it.
+   */
+  async function openPermitted(
+    path: string,
+    onHardLinks?: () => void,
+  ): Promise<{ file: FileHandle; real: string } | undefined> {
     const real = await permitted(path);
     if (!real) return undefined;
     const file = await open(real, openFlags).catch(() => undefined);
     if (!file) return undefined;
+    let named = false;
     let safe = false;
     try {
-      safe =
-        (await permitted(real)) === real &&
-        isOnlyName(await file.stat({ bigint: true }), await lstat(real, { bigint: true }));
+      if ((await permitted(real)) === real) {
+        const stats = await lstat(real, { bigint: true });
+        named = isNamedFile(await file.stat({ bigint: true }), stats);
+        safe = named && hasOneName(stats);
+      }
     } catch {
       // The path changed again: refuse it.
     } finally {
       if (!safe) await file.close();
     }
-    return safe ? file : undefined;
+    if (safe) return { file, real };
+    if (named) onHardLinks?.();
+    return undefined;
   }
 
   /** What `use` makes of the permitted open file, else undefined. */
   async function withPermitted<T>(
     path: string,
-    use: (file: FileHandle) => Promise<T>,
+    use: (file: FileHandle, real: string) => Promise<T>,
+    onHardLinks?: () => void,
   ): Promise<T | undefined> {
-    const file = await openPermitted(path);
-    if (!file) return undefined;
+    const opened = await openPermitted(path, onHardLinks);
+    if (!opened) return undefined;
     try {
-      return await use(file);
+      return await use(opened.file, opened.real);
     } finally {
-      await file.close();
+      await opened.file.close();
     }
+  }
+
+  /** Refuse a file for its hard links, naming only the path as the Onlooker wrote it. */
+  function refuseHardLinks(input: string | undefined): never {
+    throw new Error(`Onlooker cannot read ${input}: it has several hard links`);
   }
 
   /** Keep result lines whose path resolves to a permitted file, plus Pi's trailing notice. */
   async function filterLines(
     text: string,
+    hasNotice: boolean,
     candidates: (line: string) => string[],
     base: string,
     verify?: (line: string, path: string) => Promise<boolean>,
   ): Promise<string> {
-    const notice = /\n\n\[[^\n]*\]$/.exec(text);
-    const body = notice ? text.slice(0, notice.index) : text;
+    const [body, notice] = splitNotice(text, hasNotice);
     const kept: string[] = [];
     for (const line of body.split("\n")) {
       for (const path of candidates(line)) {
@@ -249,7 +264,7 @@ export function createProtectedReadTools(
       }
     }
     if (!kept.length) return "No permitted results";
-    return kept.join("\n") + (notice?.[0] ?? "");
+    return kept.join("\n") + notice;
   }
 
   const read = createReadToolDefinition(root);
@@ -271,12 +286,16 @@ export function createProtectedReadTools(
     defineTool({
       ...read,
       async execute(id, params, signal, onUpdate, ctx) {
-        const result = await withPermitted(resolve(root, params.path), (file) => {
-          const opened = createReadToolDefinition(root, {
-            operations: readOperations(file),
-          });
-          return opened.execute(id, params, signal, onUpdate, ctx);
-        });
+        const result = await withPermitted(
+          resolve(root, params.path),
+          (file, real) => {
+            const opened = createReadToolDefinition(root, {
+              operations: readOperations(file, real),
+            });
+            return opened.execute(id, params, signal, onUpdate, ctx);
+          },
+          () => refuseHardLinks(params.path),
+        );
         if (!result) throw new Error(`Onlooker cannot read ${params.path}`);
         return result;
       },
@@ -288,7 +307,8 @@ export function createProtectedReadTools(
         const directory = (await stat(path)).isDirectory();
         // Refuse a forbidden file before searching it. Ripgrep then opens the path itself, so its
         // lines are checked like those of a directory search; they name the file by its basename.
-        if (!directory && !(await withPermitted(path, async () => true)))
+        const refuse = () => refuseHardLinks(params.path);
+        if (!directory && !(await withPermitted(path, async () => true, refuse)))
           throw new Error(`Onlooker cannot read ${params.path}`);
         const base = directory ? path : dirname(path);
         const result = await grep.execute(id, { ...params, path }, signal, undefined, ctx);
@@ -301,20 +321,27 @@ export function createProtectedReadTools(
         const wanted = shownLines(shown);
         // Without a numbered line, a single-file result holds only Pi's own "No matches found".
         if (!directory && !wanted.size) return { ...result, details: undefined };
-        const verified = new Map<string, Map<number, string>>();
+        // In a file named directly, ripgrep can count NUL as a line end, depending on how it reads
+        // the file. Accept both numberings: either way the text comes from the permitted file.
+        const numberings = directory ? [false] : [false, true];
+        const verified = new Map<string, Map<number, string>[]>();
         const verify = async (line: string, candidate: string) => {
           const match = /^[:-](\d+)[:-] ([\s\S]*)$/u.exec(line.slice(candidate.length));
           const positions = wanted.get(candidate);
           if (!match || !positions) return false;
-          let source = verified.get(candidate);
-          if (!source) {
-            source = await withPermitted(resolve(base, candidate), (file) =>
-              grepSourceLines(file, positions, shown.length + 1, signal),
+          let sources = verified.get(candidate);
+          if (!sources) {
+            sources = await withPermitted(resolve(base, candidate), (file) =>
+              Promise.all(
+                numberings.map((nulEnds) =>
+                  grepSourceLines(file, positions, shown.length + 1, nulEnds, signal),
+                ),
+              ),
             );
-            if (!source) return false;
-            verified.set(candidate, source);
+            if (!sources) return false;
+            verified.set(candidate, sources);
           }
-          return source.get(Number(match[1])) === match[2];
+          return sources.some((source) => source.get(Number(match[1])) === match[2]);
         };
         return {
           ...result,
@@ -324,7 +351,13 @@ export function createProtectedReadTools(
               item.type === "text"
                 ? {
                     ...item,
-                    text: await filterLines(item.text, prefixes, base, verify),
+                    text: await filterLines(
+                      item.text,
+                      result.details !== undefined,
+                      prefixes,
+                      base,
+                      verify,
+                    ),
                   }
                 : item,
             ),
@@ -345,7 +378,12 @@ export function createProtectedReadTools(
               item.type === "text"
                 ? {
                     ...item,
-                    text: await filterLines(item.text, (line) => [line.replace(/\/$/, "")], path),
+                    text: await filterLines(
+                      item.text,
+                      result.details !== undefined,
+                      (line) => [line.replace(/\/$/, "")],
+                      path,
+                    ),
                   }
                 : item,
             ),

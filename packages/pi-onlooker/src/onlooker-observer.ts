@@ -62,7 +62,7 @@ export interface OnlookerObserverOptions {
   onError?: (message: string) => void;
   /** Called after `status` state or backlog may have changed. */
   onStateChange?: () => void;
-  /** Called once per billed response of the Onlooker Session, including its cache warming. */
+  /** Called once per billed response of the Onlooker Session, and per completed cache refresh. */
   onUsage?: (usage: OnlookerUsage) => void;
   /** Overrides of `defaultLimits`; production uses the defaults. */
   limits?: Partial<OnlookerLimits>;
