@@ -35,6 +35,9 @@ export type Launch = {
 /** Jobs that ended without a result, in a folder where even the loss could not be written. */
 const unrecorded = new Set<string>();
 
+/** Jobs that this process asked to stop. Their folder, with its stop file, can disappear first. */
+const stopping = new Set<string>();
+
 function launch() {
   const child = fork(new URL("./worker.mjs", import.meta.url), [getPackageDir()], {
     detached: true,
@@ -144,25 +147,27 @@ export function unusable(dir: string, session: string) {
 }
 
 export function stop(dir: string) {
-  if (status(dir) === "running") writeFileSync(join(dir, "stop"), "");
+  if (status(dir) !== "running") return;
+  writeFileSync(join(dir, "stop"), "");
+  stopping.add(dir);
 }
-export function observe(
-  dir: string,
-  changed: () => void,
-  failed: (error: Error) => void,
-  persistent = false,
-) {
+export function stopRequested(dir: string) {
+  return stopping.has(dir) || existsSync(join(dir, "stop"));
+}
+export function observe(dir: string, changed: () => void, persistent = false) {
   // macOS may not report writes to an open log on its parent directory.
   const events = watch(dir, { persistent }, (_event, file) => {
     if (!file || file === "result" || file === "lost") changed();
   });
-  events.on("error", failed);
+  // A failed watcher says nothing about the job. `recheck` still sees its result, or its missing folder.
+  events.on("error", () => {});
   // macOS can also drop events when several watchers run at once. A lost one only delays by a second.
   const recheck = setInterval(changed, 1000);
-  recheck.unref();
+  // A failed persistent watcher no longer keeps Node alive.
+  if (!persistent) recheck.unref();
   try {
     const output = watch(join(dir, "output"), { persistent: false }, changed);
-    output.on("error", failed);
+    output.on("error", () => {});
     return () => {
       clearInterval(recheck);
       events.close();
@@ -201,7 +206,7 @@ export function foreground(dir: string, opts: Options, move: Promise<void>) {
   // A foreground caller may have neither a terminal nor a promotion timer keeping Node alive.
   let close: () => void;
   try {
-    close = observe(dir, read, reject, true);
+    close = observe(dir, read, true);
   } catch (error) {
     closeSync(fd);
     throw error;

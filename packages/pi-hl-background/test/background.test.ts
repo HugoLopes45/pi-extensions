@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
   appendFileSync,
   chmodSync,
   existsSync,
@@ -12,6 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -35,6 +36,10 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { errorCode } from "pi-hl-utils/errors";
 import { createMenuTui } from "pi-hl-utils/testing/menu-ui";
 import { it, expect, onTestFinished, vi } from "vitest";
+
+// The extension keeps the `watch` it first loads, so this spy stays for the whole file.
+const watching = vi.spyOn(fs, "watch");
+syncBuiltinESMExports();
 
 async function start(
   afterSeconds = 30,
@@ -259,6 +264,29 @@ it("ends a foreground command whose completion event never arrives, leaving no t
   expect(output).toBe("0 0");
 });
 
+it("ends a foreground command whose watchers fail, without another reason to stay alive", () => {
+  const output = standalone(`
+    const watchers = [];
+    const { watch } = fs;
+    fs.watch = (...args) => {
+      const watcher = watch(...args);
+      watchers.push(watcher);
+      return watcher;
+    };
+    syncBuiltinESMExports();
+    const ended = run();
+    assert.equal(watchers.length, 2);
+    for (const watcher of watchers) {
+      // Node closes a watcher before it reports its error.
+      watcher.close();
+      watcher.emit("error", new Error("watch failed"));
+    }
+    setTimeout(() => writeFileSync(join(dir, "result"), "0"), 300).unref();
+    console.log(await ended);
+  `);
+  expect(output).toBe("0");
+});
+
 it("releases the directory watcher and file if the log disappears after open", () => {
   const output = standalone(`
     const open = fs.openSync;
@@ -480,6 +508,14 @@ function publishResult(dir: string, value: string) {
   renameSync(resolve(dir, "pending"), resolve(dir, "result"));
 }
 
+/** The folder that a real command uses, before and after its handoff. */
+function jobFolder(manager: SessionManager) {
+  const hash = createHash("sha256").update(manager.getSessionId()).digest("hex").slice(0, 16);
+  const name = readdirSync("/tmp").find((file) => file.startsWith("hl-bg-" + hash + "-"));
+  if (!name) throw new Error("Missing job folder");
+  return resolve("/tmp", name);
+}
+
 function savedJobs(count: number) {
   const manager = SessionManager.inMemory(import.meta.dirname);
   const hash = createHash("sha256").update(manager.getSessionId()).digest("hex").slice(0, 16);
@@ -574,6 +610,567 @@ it("reports a job whose folder disappears and frees its slot", async () => {
   expect(notices[0]).toContain("#1: monitoring lost: ENOENT");
   expect(widget(80)).toEqual([]);
   expect(await call("bash", { command: "sleep 0.6", background: true })).toContain("Background #2");
+});
+
+it.each(["folder", "log"])(
+  "tells the agent once that the result is unknown when a running job loses its %s",
+  { timeout: 15000 },
+  async (part) => {
+    const manager = SessionManager.inMemory(import.meta.dirname);
+    const { session, call, faux, notices, close } = await start(30, manager);
+    await call("bash", { command: "sleep 1.5", background: true });
+    const dir = jobFolder(manager);
+    let request = "";
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context.messages);
+        return fauxAssistantMessage("noted");
+      },
+    ]);
+    if (part === "folder") rmSync(dir, { recursive: true });
+    if (part === "log") rmSync(resolve(dir, "output"));
+    await expect.poll(() => request, { timeout: 3000 }).toContain("Background #1: monitoring lost");
+    expect(request).toContain("ENOENT");
+    expect(request).toContain("Result unknown, the command may still be running");
+    // The command ends in the meantime. That must not add a second message.
+    await delay(2000);
+    expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+    expect(faux.state.callCount).toBe(3);
+    await close();
+    const again = await start(30, manager);
+    await delay(200);
+    expect(again.notices).toEqual([]);
+    expect(again.session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+    expect(again.faux.state.callCount).toBe(0);
+  },
+);
+
+it("reports the real result once when both watchers of a running job fail", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, call, faux, notices, close } = await start(30, manager);
+  await call("bash", { command: "sleep 1.5; exit 7", background: true });
+  let request = "";
+  faux.setResponses([
+    (context) => {
+      request = JSON.stringify(context.messages);
+      return fauxAssistantMessage("noted");
+    },
+  ]);
+  const latest = watching.mock.results
+    .slice(-2)
+    .flatMap((made) => (made.type === "return" ? [made.value] : []));
+  expect(latest).toHaveLength(2);
+  for (const watcher of latest) {
+    // Node closes a watcher before it reports its error.
+    watcher.close();
+    watcher.emit("error", new Error("watch failed"));
+  }
+  await expect.poll(() => request, { timeout: 5000 }).toContain("Background #1: exit 7");
+  await delay(1200);
+  expect(notices).toEqual([expect.stringContaining("#1: exit 7")]);
+  const told = [{ role: "custom", content: "Background #1: exit 7" }];
+  expect(session.messages.filter((m) => m.role === "custom")).toMatchObject(told);
+  await close();
+  const again = await start(30, manager);
+  await delay(200);
+  expect(again.notices).toEqual([]);
+  expect(again.session.messages.filter((m) => m.role === "custom")).toMatchObject(told);
+}, 15_000);
+
+it("adds nothing when the folder of a delivered job disappears", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, notices } = await start(30, manager);
+  for (const dir of dirs) publishResult(dir, "7");
+  await expect.poll(() => notices).toHaveLength(1);
+  const told = [{ role: "custom", content: "Background #1: exit 7" }];
+  expect(session.messages).toMatchObject(told);
+  for (const dir of dirs) rmSync(dir, { recursive: true });
+  await delay(1200);
+  expect(session.messages).toMatchObject(told);
+  expect(notices).toHaveLength(1);
+});
+
+it("adds no message when a foreground command loses its folder", { timeout: 15000 }, async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, call, notices } = await start(30, manager);
+  const result = call("bash", { command: "sleep 3", background: false });
+  const dir = await vi.waitFor(() => jobFolder(manager), { timeout: 5000 });
+  const watched = () => watching.mock.calls.some(([path]) => path === resolve(dir, "output"));
+  await expect.poll(watched, { timeout: 5000 }).toBe(true);
+  rmSync(dir, { recursive: true });
+  expect(await result).toContain("Job folder removed");
+  await delay(1200);
+  expect(session.messages.filter((m) => m.role === "custom")).toEqual([]);
+  expect(notices).toEqual([]);
+});
+
+it("never tells the agent when a job asked to stop loses its folder", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, call, notices, close } = await start(30, manager);
+  await call("background", { id: 1, stop: true });
+  for (const dir of dirs) {
+    expect(existsSync(resolve(dir, "stop"))).toBe(true);
+    rmSync(dir, { recursive: true });
+  }
+  await expect.poll(() => notices).toHaveLength(1);
+  expect(notices[0]).toContain("#1: monitoring lost");
+  await delay(200);
+  expect(session.messages.filter((m) => m.role === "custom")).toEqual([]);
+  await close();
+  const again = await start(30, manager);
+  await delay(200);
+  expect(again.notices).toEqual([]);
+  expect(again.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("keeps Pi alive when it cannot save that a stopped job was lost", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { call, notices } = await start(30, manager);
+  await call("background", { id: 1, stop: true });
+  const save = vi.spyOn(manager, "appendCustomEntry").mockImplementation(() => {
+    throw new Error("disk full");
+  });
+  for (const dir of dirs) rmSync(dir, { recursive: true });
+  await expect.poll(() => notices).toHaveLength(1);
+  expect(notices[0]).toContain("#1: monitoring lost");
+  expect(save).toHaveBeenCalledWith("pi-hl-background-reported", dirs[0]);
+  save.mockRestore();
+  expect(await call("background", {})).toContain("#1 running · monitoring lost");
+});
+
+it("tells the agent once, before it settles, about a job lost during its turn", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, faux, notices, widget } = await start(30, manager);
+  let request = "";
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 2", background: true })),
+    async () => {
+      rmSync(resolve(jobFolder(manager), "output"));
+      await expect.poll(() => widget(80), { timeout: 3000 }).toEqual([]);
+      return fauxAssistantMessage("Ready");
+    },
+    (context) => {
+      request = JSON.stringify(context.messages);
+      return fauxAssistantMessage("Noted");
+    },
+  ]);
+  await session.prompt("Run the check");
+  expect(request.match(/Background #1: monitoring lost/g)).toHaveLength(1);
+  // The command ends in the meantime. That must not add a second message.
+  await delay(2500);
+  // Only a delivery before settling carries this detail.
+  expect(session.messages.filter((m) => m.role === "custom")).toMatchObject([
+    { details: { requestedContinuation: true } },
+  ]);
+  expect(notices).toHaveLength(1);
+  expect(faux.state.callCount).toBe(3);
+}, 15_000);
+
+it("does not call a result unknown after the agent read it without its log", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, faux, widget } = await start(30, manager);
+  faux.setResponses([
+    async () => {
+      for (const dir of dirs) rmSync(resolve(dir, "output"));
+      await expect.poll(() => widget(80), { timeout: 3000 }).toEqual([]);
+      for (const dir of dirs) publishResult(dir, "0");
+      return fauxAssistantMessage(fauxToolCall("background", { id: 1 }));
+    },
+    fauxAssistantMessage("Done"),
+  ]);
+  await session.prompt("Check the job");
+  await delay(300);
+  expect(JSON.stringify(session.messages)).toContain("exit 0 (output unavailable)");
+  expect(session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("tells the agent nothing about a lost job that it stops before the end of its turn", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, faux, widget } = await start(30, manager);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 5", background: true })),
+    async () => {
+      rmSync(resolve(jobFolder(manager), "output"));
+      await expect.poll(() => widget(80), { timeout: 3000 }).toEqual([]);
+      return fauxAssistantMessage(fauxToolCall("background", { id: 1, stop: true }));
+    },
+    fauxAssistantMessage("Stopped"),
+    fauxAssistantMessage("Unexpected turn"),
+  ]);
+  await session.prompt("Run the check");
+  await delay(300);
+  expect(session.messages.filter((m) => m.role === "custom")).toEqual([]);
+  expect(faux.state.callCount).toBe(3);
+}, 15_000);
+
+it("tells the agent the real result of a lost job that finished before the end of its turn", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, faux, widget } = await start(30, manager);
+  let request = "";
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bash", { command: "sleep 2", background: true })),
+    async () => {
+      const dir = jobFolder(manager);
+      rmSync(resolve(dir, "output"));
+      await expect.poll(() => widget(80), { timeout: 3000 }).toEqual([]);
+      await expect.poll(() => existsSync(resolve(dir, "result")), { timeout: 5000 }).toBe(true);
+      return fauxAssistantMessage("Ready");
+    },
+    (context) => {
+      request = JSON.stringify(context.messages);
+      return fauxAssistantMessage("Noted");
+    },
+  ]);
+  await session.prompt("Run the check");
+  await delay(300);
+  expect(request).toContain('"Background #1: exit 0"');
+  expect(JSON.stringify(session.messages)).not.toContain("Result unknown");
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+}, 15_000);
+
+it("still lists and stops a running job on the first reopening after its log disappeared", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "worker"), String(process.pid));
+    rmSync(resolve(dir, "output"));
+  }
+  const { call } = await start(30, manager);
+  expect(await call("background", {})).toBe("#1 running · monitoring lost: log missing");
+  await call("background", { id: 1, stop: true });
+  for (const dir of dirs) expect(existsSync(resolve(dir, "stop"))).toBe(true);
+});
+
+it.each([
+  { event: "ends", failing: ["appendCustomMessageEntry", "appendCustomEntry"] as const },
+  { event: "loses its log", failing: ["appendCustomMessageEntry", "appendCustomEntry"] as const },
+  { event: "ends", failing: ["appendCustomMessageEntry"] as const },
+])(
+  "warns once and keeps the result for reopening when a job $event and $failing cannot be saved",
+  async ({ event, failing }) => {
+    const { manager, dirs } = savedJobs(1);
+    for (const dir of dirs) writeFileSync(resolve(dir, "worker"), String(process.pid));
+    const { session, notices, close } = await start(30, manager);
+    const spies = failing.map((name) =>
+      vi.spyOn(manager, name).mockImplementation(() => {
+        throw new Error("disk full");
+      }),
+    );
+    for (const dir of dirs) {
+      if (event === "ends") publishResult(dir, "7");
+      else rmSync(resolve(dir, "output"));
+    }
+    const warnings = () => notices.filter((text) => text.includes("could not save"));
+    await expect.poll(warnings, { timeout: 3000 }).toHaveLength(1);
+    await delay(1200);
+    expect(warnings()).toHaveLength(1);
+    expect(session.messages).toEqual([]);
+    for (const spy of spies) spy.mockRestore();
+    await close();
+    const again = await start(30, manager);
+    expect(again.session.messages).toHaveLength(1);
+    expect(JSON.stringify(again.session.messages)).toContain(
+      event === "ends" ? "Background #1: exit 7" : "Background #1: monitoring lost",
+    );
+  },
+);
+
+/** Makes Pi refuse to save extension messages, as a full disk would. */
+function refuseMessages(manager: SessionManager) {
+  return vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(() => {
+    throw new Error("disk full");
+  });
+}
+async function customMessages(manager: SessionManager) {
+  const { session, close } = await start(30, manager);
+  const messages = session.messages.filter((m) => m.role === "custom");
+  await close();
+  return messages.map((m) => m.content);
+}
+
+it("tells the agent on reopening when the message that wakes it cannot be saved", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { call, close } = await start(30, manager);
+  await call("bash", { command: "sleep 0.6; exit 7", background: true });
+  const refused = refuseMessages(manager);
+  await expect.poll(() => refused.mock.calls.length, { timeout: 3000 }).toBe(1);
+  await delay(300);
+  refused.mockRestore();
+  await close();
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+});
+
+it("does not repeat on reopening a result whose waking message was saved", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { call, close, session } = await start(30, manager);
+  await call("bash", { command: "sleep 0.6; exit 7", background: true });
+  await expect
+    .poll(() => session.messages.filter((m) => m.role === "custom"), { timeout: 3000 })
+    .toHaveLength(1);
+  await session.waitForIdle();
+  await close();
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+});
+
+it("does not repeat on reopening a result that an older version reported", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) {
+    publishResult(dir, "7");
+    manager.appendCustomEntry("pi-hl-background-reported", dir);
+  }
+  expect(await customMessages(manager)).toEqual([]);
+});
+
+it("tells the agent on reopening when Pi closes before the message that wakes it is saved", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const held = Promise.withResolvers<void>();
+  const waking = Promise.withResolvers<void>();
+  const { call, close } = await start(30, manager, 16, undefined, [
+    (pi) => {
+      pi.on("message_start", async (event) => {
+        if (event.message.role !== "custom") return;
+        waking.resolve();
+        await held.promise;
+      });
+    },
+  ]);
+  await call("bash", { command: "sleep 0.6; exit 7", background: true });
+  await waking.promise;
+  // The next Pi process sees only what the session file holds now.
+  const entries = structuredClone(manager.getEntries());
+  held.resolve();
+  await close();
+  const kept = vi.spyOn(manager, "getEntries").mockReturnValue(entries);
+  onTestFinished(() => kept.mockRestore());
+  const { session } = await start(30, manager);
+  expect(JSON.stringify(session.messages.at(-1))).toContain("Background #1: exit 7");
+  expect(manager.getBranch().at(-1)).toMatchObject({ type: "custom_message" });
+});
+
+it("tells the agent on reopening when a message held by another extension cannot be saved", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { faux, session, close } = await start(30, manager, 16, undefined, [
+    (pi) => {
+      pi.on("agent_settled", async () => delay(900));
+    },
+  ]);
+  const refused = refuseMessages(manager);
+  faux.setResponses([
+    fauxAssistantMessage(launch(0.5, 7)),
+    fauxAssistantMessage("Done"),
+    fauxAssistantMessage("Unexpected"),
+  ]);
+  await session.prompt("Check");
+  await expect.poll(() => refused.mock.calls.length, { timeout: 3000 }).toBe(1);
+  await delay(1200);
+  refused.mockRestore();
+  await close();
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+});
+
+it("tells the agent on reopening when a message sent during a compaction cannot be saved", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { call, session, close } = await start(30, manager, 16, undefined, [
+    (pi) => {
+      pi.on("session_before_compact", async () => {
+        for (const dir of dirs) publishResult(dir, "7");
+        await delay(600);
+        return { cancel: true };
+      });
+    },
+  ]);
+  for (let i = 0; i < 3; i++) await call("bash", { command: "seq 400" });
+  const refused = refuseMessages(manager);
+  await expect(session.compact()).rejects.toThrow("cancelled");
+  expect(refused).toHaveBeenCalledOnce();
+  refused.mockRestore();
+  await close();
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+});
+
+it("tells the agent on reopening when a message added before it settles cannot be saved", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { faux, session, close } = await start(30, manager);
+  const refused = refuseMessages(manager);
+  faux.setResponses([
+    fauxAssistantMessage(launch(0.3, 7)),
+    async () => {
+      await delay(700);
+      return fauxAssistantMessage("Done");
+    },
+    fauxAssistantMessage("Unexpected"),
+  ]);
+  await expect(session.prompt("Check")).rejects.toThrow("disk full");
+  expect(refused).toHaveBeenCalledOnce();
+  refused.mockRestore();
+  await close();
+  expect(await customMessages(manager)).toEqual(["Background #1: exit 7"]);
+});
+
+it.each(["read", "removed"])(
+  "stays silent on reopening about a job %s after its message could not be saved",
+  async (action) => {
+    const manager = SessionManager.inMemory(import.meta.dirname);
+    const { call, choices, session, close } = await start(30, manager);
+    await call("bash", { command: "sleep 0.6; exit 7", background: true });
+    const refused = refuseMessages(manager);
+    await expect.poll(() => refused.mock.calls.length, { timeout: 3000 }).toBe(1);
+    await delay(300);
+    refused.mockRestore();
+    if (action === "read") {
+      await call("background", { id: 1 });
+    } else {
+      choices.push("#1 exit 7", "Remove", "yes");
+      await session.prompt("/bg");
+    }
+    await close();
+    expect(await customMessages(manager)).toEqual([]);
+  },
+);
+
+it("never sends the folder of a reported job to the model", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) publishResult(dir, "7");
+  const { session, faux } = await start(30, manager);
+  let request = "";
+  faux.setResponses([
+    (context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await session.prompt("Continue");
+  expect(request).toContain("Background #1: exit 7");
+  for (const dir of dirs) expect(request).not.toContain(dir);
+});
+
+/** Entries this extension saved. Pi also saves its own when a session opens. */
+function ownEntries(manager: SessionManager) {
+  return manager
+    .getEntries()
+    .filter((entry) => "customType" in entry && entry.customType.startsWith("pi-hl-background"));
+}
+
+/** Reopens a session whose job was reported lost, after the job's worker died without any record. */
+async function reopenAfterWorkerDeath({ manager, dirs }: ReturnType<typeof savedJobs>) {
+  const dead = String(spawnSync("true").pid);
+  dirs.forEach((dir) => writeFileSync(resolve(dir, "worker"), dead));
+  const before = ownEntries(manager);
+  const { session, call, choices, notices } = await start(30, manager);
+  const list = await call("background", {});
+  choices.push("#1 worker lost", "Remove", "yes");
+  const told = [...notices];
+  await session.prompt("/bg");
+  return {
+    list,
+    told,
+    saved: ownEntries(manager).length - before.length,
+    left: dirs.filter((dir) => existsSync(dir)),
+  };
+}
+
+it("frees a lost job already reported by a saved message when its worker dies, without telling it again", async () => {
+  const saved = savedJobs(1);
+  saved.dirs.forEach((dir) => writeFileSync(resolve(dir, "worker"), String(process.pid)));
+  const { session, close } = await start(30, saved.manager);
+  for (const dir of saved.dirs) rmSync(resolve(dir, "output"));
+  await expect.poll(() => session.messages, { timeout: 3000 }).toHaveLength(1);
+  await close();
+  // Keep only the message: this is what a session holds when Pi saved the report itself.
+  expect(ownEntries(saved.manager).map((entry) => entry.type)).toEqual([
+    "custom",
+    "custom_message",
+  ]);
+  const result = await reopenAfterWorkerDeath(saved);
+  expect(result).toMatchObject({ list: "#1 worker lost", told: [], left: [] });
+});
+
+it("frees a lost job already reported by an older version when its worker dies, without telling it again", async () => {
+  const saved = savedJobs(1);
+  for (const dir of saved.dirs) saved.manager.appendCustomEntry("pi-hl-background-reported", dir);
+  expect(await reopenAfterWorkerDeath(saved)).toEqual({
+    list: "#1 worker lost",
+    told: [],
+    saved: 0,
+    left: [],
+  });
+});
+
+it("does not alert on each reopening when a reported loss cannot be written", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const dead = String(spawnSync("true").pid);
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "worker"), dead);
+    manager.appendCustomEntry("pi-hl-background-reported", dir);
+    chmodSync(dir, 0o500);
+    onTestFinished(() => chmodSync(dir, 0o700));
+  }
+  const count = ownEntries(manager).length;
+  const { call, notices } = await start(30, manager);
+  expect(notices).toEqual([]);
+  expect(ownEntries(manager)).toHaveLength(count);
+  expect(await call("background", {})).toBe("#1 running · monitoring lost: reported earlier");
+});
+
+it("tells once on reopening that a job lost its log while Pi was closed", async () => {
+  const { manager, dirs } = savedJobs(1);
+  for (const dir of dirs) rmSync(resolve(dir, "output"));
+  const { session, faux, notices, close } = await start(30, manager);
+  expect(notices).toHaveLength(1);
+  expect(session.messages).toMatchObject([{ role: "custom" }]);
+  expect(JSON.stringify(session.messages)).toMatch(
+    /Background #1: monitoring lost: log missing.*may still be running/,
+  );
+  expect(notices[0]).toContain("#1: monitoring lost: log missing");
+  expect(faux.state.callCount).toBe(0);
+  await close();
+  const again = await start(30, manager);
+  expect(again.notices).toEqual([]);
+  expect(again.session.messages).toHaveLength(1);
+});
+
+it("never tells the agent that a stopped job lost its log while Pi was closed", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { call, close } = await start(30, manager);
+  await call("background", { id: 1, stop: true });
+  await close();
+  for (const dir of dirs) rmSync(resolve(dir, "output"));
+  const second = await start(30, manager);
+  expect(second.notices).toHaveLength(1);
+  await second.close();
+  const third = await start(30, manager);
+  expect(third.notices).toEqual([]);
+  expect(third.session.messages.filter((m) => m.role === "custom")).toEqual([]);
+});
+
+it("still shows after reopening that a running job is no longer followed", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, faux, close } = await start(30, manager);
+  for (const dir of dirs) rmSync(resolve(dir, "output"));
+  await expect.poll(() => session.messages, { timeout: 3000 }).toHaveLength(1);
+  expect(faux.state.callCount).toBe(0);
+  await close();
+  const again = await start(30, manager);
+  expect(await again.call("background", {})).toBe("#1 running · monitoring lost: reported earlier");
+  expect(again.notices).toEqual([]);
+  for (const dir of dirs) publishResult(dir, "0");
+  expect(await again.call("background", {})).toBe("#1 exit 0");
+});
+
+it("does not tell the agent about a lost job that was asked to stop", async () => {
+  const { manager, dirs } = savedJobs(1);
+  const { session, notices } = await start(30, manager);
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "stop"), "");
+    rmSync(resolve(dir, "output"));
+  }
+  await expect.poll(() => notices).toHaveLength(1);
+  expect(notices[0]).toContain("#1: monitoring lost: ENOENT");
+  await delay(200);
+  expect(session.messages).toEqual([]);
 });
 
 it("keeps a silent job and the newest job identifiable in a short terminal", async () => {
@@ -1180,7 +1777,7 @@ it("keeps later jobs available after a saved directory loses its log", async () 
   session.sessionManager.appendCustomEntry("pi-hl-background", missing);
   await call("bash", { command: "echo healthy; sleep 1", background: true });
   await session.reload();
-  expect(await call("background", {})).toContain("#1 unavailable");
+  expect(await call("background", {})).toContain("#1 running · monitoring lost: log missing");
   expect(await call("background", { id: 2 })).toContain("healthy");
 });
 

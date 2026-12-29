@@ -4,12 +4,14 @@ import type {
   AgentBeforeSettleEvent,
   ExtensionAPI,
   ExtensionContext,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { errorText } from "pi-hl-utils/errors";
+import { isRecord } from "pi-hl-utils/record";
 import { formatDuration, joinInline, statusMark, widgetLines } from "pi-hl-utils/ui";
 
-import { observe, recoverWorker, status, tail } from "./job.js";
+import { observe, recoverWorker, status, stopRequested, tail } from "./job.js";
 
 export const key = "pi-hl-background";
 const reported = key + "-reported";
@@ -86,6 +88,12 @@ function progress(dir: string, name?: string) {
     },
   };
 }
+function recordedJobs(entry: SessionEntry): unknown[] {
+  if (entry.type === "custom" && entry.customType === reported) return [entry.data];
+  if (entry.type !== "custom_message" || entry.customType !== key) return [];
+  return isRecord(entry.details) && Array.isArray(entry.details.jobs) ? entry.details.jobs : [];
+}
+
 export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   const active = new Map<
     number,
@@ -97,7 +105,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   >();
   let ticker: NodeJS.Timeout | undefined;
   type Result = { id: number; result: string };
-  const notices = new Map<string, Result & { wake: number | undefined }>();
+  const notices = new Map<string, Result & { wake: number | undefined; lost?: boolean }>();
   let running = false;
   const resumed: Result[] = [];
   const failures: Result[] = [];
@@ -128,13 +136,10 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       issues.length ? "warning" : "info",
     );
   }
-  const delivered = new Set(
-    ctx.sessionManager
-      .getEntries()
-      .flatMap((entry) =>
-        entry.type === "custom" && entry.customType === reported ? [entry.data] : [],
-      ),
-  );
+  /** Jobs whose report, or a marker that the agent needs none, is in the session. */
+  const recorded = new Set(ctx.sessionManager.getEntries().flatMap(recordedJobs));
+  /** Jobs that this process does not tell again, even if Pi then fails to save their message. */
+  const delivered = new Set(recorded);
   let timer: NodeJS.Timeout | undefined;
   let revision = 0;
   /** The run failed. Another extension may still continue it, on another model for example. */
@@ -146,8 +151,10 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   }
   function seen(dir: string, id?: number) {
     if (id !== undefined && active.has(id)) close(id);
-    if (delivered.has(dir)) return;
-    pi.appendEntry(reported, dir);
+    if (!recorded.has(dir)) {
+      pi.appendEntry(reported, dir);
+      recorded.add(dir);
+    }
     delivered.add(dir);
     notices.delete(dir);
   }
@@ -205,6 +212,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   function reconcile() {
     // A completion can still be waiting for its event or its next recheck. Include it in this delivery.
     for (const job of active.values()) job.check();
+    for (const [dir, notice] of notices) if (notice.lost) reviewLost(dir);
     clearTimeout(timer);
     timer = undefined;
     if (!running) summarize(failures.splice(0));
@@ -226,16 +234,36 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       wake,
     };
   }
-  function flush(restoring = false) {
+  function deliver() {
     reconcile();
     // A follow-up already queued in Pi cannot be withdrawn when the agent reads a job.
     if (running || !notices.size) return;
     const { entry, wake } = message();
     const before = ctx.sessionManager.getEntries().length;
-    pi.sendMessage(entry, { triggerTurn: wake, deliverAs: "followUp" });
-    // Pi reports a failed save as an extension error, not to this caller.
-    if (restoring && !savedSince(before)) throw new Error("message not recorded");
-    for (const dir of notices.keys()) seen(dir);
+    // Pi can save this message much later, or never. It carries its jobs, so that they count as reported
+    // on reopening only if it was saved. Pi does not send details to the model.
+    const details = { jobs: [...notices.keys()] };
+    pi.sendMessage({ ...entry, details }, { triggerTurn: wake, deliverAs: "followUp" });
+    // Pi reports a failed save as an extension error, not to this caller. A message that starts a turn,
+    // or waits for the end of one, is saved later.
+    if (!wake && ctx.isIdle() && !savedSince(before)) throw new Error("message not recorded");
+    for (const dir of notices.keys()) delivered.add(dir);
+    notices.clear();
+  }
+  /** This runs from a timer, where an error would end Pi. */
+  function flush() {
+    try {
+      deliver();
+    } catch (error) {
+      // Unmarked jobs are told again on the next resume. Trying again now would repeat this warning.
+      notices.clear();
+      ctx.ui.notify(
+        "Background could not save earlier results in the session: " +
+          errorText(error) +
+          ". It retries when you reopen the session.",
+        "warning",
+      );
+    }
   }
   function savedSince(count: number) {
     return ctx.sessionManager
@@ -253,7 +281,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     const { entry, wake } = message();
     // Without a next request, preserve the idle batch window for an immediate final read.
     if (!wake && !event.continue && !event.context.pendingMessages.length) return;
-    // Commit the summary and its replay markers together, even if a later handler aborts.
+    // Pi saves the summary first, so a failure leaves no marker. Goal compares the summary's details
+    // exactly, so its jobs cannot go there.
     const markers = Array.from(notices.keys(), (dir) => {
       delivered.add(dir);
       return { type: "custom" as const, customType: reported, data: dir };
@@ -268,11 +297,52 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       continue: event.continue || requestedContinuation,
     };
   }
+  function tellLost(dir: string, { id, result }: Result, wake: number | undefined) {
+    const advice =
+      ". Result unknown, the command may still be running. Check its effects before retrying";
+    notices.set(dir, { id, result: result + advice, wake, lost: true });
+    reviewLost(dir);
+  }
+  /** A lost job can be stopped, or record its result, before its message leaves. */
+  function reviewLost(dir: string) {
+    const notice = notices.get(dir);
+    if (!notice) return;
+    if (stopRequested(dir)) {
+      silence(dir);
+      return;
+    }
+    try {
+      const result = status(dir);
+      if (result !== "running") notices.set(dir, { ...notice, result, lost: false });
+    } catch {
+      // An unreadable result leaves the job lost.
+    }
+  }
+  /** The agent has nothing to learn about a job that was asked to stop. */
+  function silence(dir: string) {
+    notices.delete(dir);
+    try {
+      seen(dir);
+    } catch {
+      // This can run from a timer, where an error would end Pi. The job is told again on the next resume.
+    }
+  }
   function track(dir: string, id: number, started: number | undefined, name?: string) {
-    if (delivered.has(dir)) return;
+    if (delivered.has(dir)) {
+      // A reported job that still runs was lost earlier. Its status shows this only while it runs.
+      lost.set(id, "reported earlier");
+      try {
+        recoverWorker(dir);
+      } catch {
+        // The loss cannot be recorded, for example in a read-only folder. The agent was already told.
+      }
+      return;
+    }
     function failed(error: unknown) {
       close(id);
-      failures.push(failure(id, errorText(error)));
+      const problem = failure(id, errorText(error));
+      failures.push(problem);
+      tellLost(dir, problem, started);
       timer ??= setTimeout(flush, 100);
     }
     function check() {
@@ -309,7 +379,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
       }
     }
     const display = progress(dir, name);
-    const stopWatching = observe(dir, check, failed);
+    const stopWatching = observe(dir, check);
     // An immediate append can precede native watcher readiness. Reconcile once, not on every frame.
     const startup = setTimeout(check, 100);
     startup.unref();
@@ -333,6 +403,12 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     unavailable(id: number, cause: string) {
       resumed.push(failure(id, cause));
     },
+    /** A saved job still runs, but its log is gone. */
+    missingLog(dir: string, id: number) {
+      const problem = failure(id, "log missing");
+      resumed.push(problem);
+      tellLost(dir, problem, undefined);
+    },
     unusable(dir: string, id: number, reason: string) {
       if (delivered.has(dir)) return;
       const result =
@@ -343,18 +419,7 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     finishRestore() {
       summarize(resumed.splice(0), true);
       // The agent may still be waiting for these jobs. Tell it before the next prompt, without a new turn.
-      try {
-        flush(true);
-      } catch (error) {
-        // Unmarked jobs are told again on the next resume. A later flush could throw outside any handler.
-        notices.clear();
-        ctx.ui.notify(
-          "Background could not save earlier results in the session: " +
-            errorText(error) +
-            ". It retries when you reopen the session.",
-          "warning",
-        );
-      }
+      flush();
     },
     revision: () => revision,
     invalidate() {

@@ -154,6 +154,23 @@ export default function background(pi: ExtensionAPI) {
     description: "Move foreground Bash to the background",
     handler: moveForeground,
   });
+  function restoreJob(
+    observer: ReturnType<typeof monitor>,
+    session: string,
+    id: number,
+    job: Static<typeof savedJob>,
+  ) {
+    try {
+      const reason = unusable(job.dir, session);
+      if (reason) observer.unusable(job.dir, id, reason);
+      if (!owned(job.dir, session)) return;
+      jobs[id - 1] = job;
+      observer.track(job.dir, id, undefined, job.label);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") observer.missingLog(job.dir, id);
+      else observer.unavailable(id, errorText(error));
+    }
+  }
   function restore(ctx: ExtensionContext, session: string) {
     jobs.length = 0;
     const observer = monitor(pi, ctx);
@@ -162,21 +179,7 @@ export default function background(pi: ExtensionAPI) {
       // Every saved job owns its session-wide number, even when its log cannot be opened.
       const data = typeof entry.data === "string" ? { dir: entry.data } : entry.data;
       const id = jobs.push(undefined);
-      try {
-        if (!Value.Check(savedJob, data)) continue;
-        const reason = unusable(data.dir, session);
-        if (reason) observer.unusable(data.dir, id, reason);
-        if (!owned(data.dir, session)) continue;
-        jobs[id - 1] = data;
-        observer.track(data.dir, id, undefined, data.label);
-      } catch (error) {
-        if (errorCode(error) === "ENOENT") {
-          jobs[id - 1] = undefined;
-          observer.unavailable(id, "output unavailable. Check command effects before retrying");
-        } else {
-          observer.unavailable(id, errorText(error));
-        }
-      }
+      if (Value.Check(savedJob, data)) restoreJob(observer, session, id, data);
     }
     observer.finishRestore();
     return observer;
@@ -297,14 +300,14 @@ export default function background(pi: ExtensionAPI) {
     // Reading a finished job in the UI must not consume the agent's notification.
     if (reader === "user") observer?.refresh(id);
     const { state, text: result } = readStatus(dir, id);
-    let output: string;
+    let output: string | undefined;
     try {
       output = tail(dir);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
-      return result + " (output unavailable)";
     }
     if (reader === "agent" && state && state !== "running") observer?.seen(dir, id);
+    if (output === undefined) return result + " (output unavailable)";
     return result + " " + dir + "/output\n" + output;
   }
   function remove(dir: string, index: number, ctx: ExtensionContext) {
