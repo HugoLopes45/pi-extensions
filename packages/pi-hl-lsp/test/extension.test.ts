@@ -2481,3 +2481,46 @@ it("ships the full license and notices of the bundled vscode-jsonrpc", async () 
   for (const name of ["License.txt", "thirdpartynotices.txt"])
     expect(notices).toContain((await readFile(join(jsonrpc, name), "utf8")).trim());
 });
+
+it("tells permission extensions and the Onlooker what each tool does", async () => {
+  const { runtime } = await session(false);
+  const reads = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+  const edits = {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  };
+  // Every tool of this extension, strictly, so that a new one without annotations fails here.
+  const tools = runtime.session.getAllTools();
+  const own = tools.find(({ name }) => name === "hl_lsp_status")?.sourceInfo.path;
+  expect(
+    Object.fromEntries(
+      tools
+        .filter(({ sourceInfo }) => sourceInfo.path === own)
+        .map(({ name, annotations }) => [name, annotations]),
+    ),
+  ).toStrictEqual({
+    hl_lsp_hover: reads,
+    hl_lsp_definition: reads,
+    hl_lsp_type_definition: reads,
+    hl_lsp_implementation: reads,
+    hl_lsp_references: reads,
+    hl_lsp_incoming_calls: reads,
+    hl_lsp_outgoing_calls: reads,
+    hl_lsp_status: reads,
+    hl_lsp_code_actions: reads,
+    hl_lsp_workspace_symbols: reads,
+    hl_lsp_diagnostics: reads,
+    hl_lsp_symbols: reads,
+    hl_lsp_reload: { ...reads, readOnlyHint: false },
+    hl_lsp_rename: edits,
+    hl_lsp_rename_file: edits,
+    hl_lsp_apply_code_action: edits,
+  });
+});

@@ -808,6 +808,12 @@ export default function contextKit(pi: ExtensionAPI): void {
         }),
       ),
     }),
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const branch = ctx.sessionManager.getBranch();
       let text: string;
