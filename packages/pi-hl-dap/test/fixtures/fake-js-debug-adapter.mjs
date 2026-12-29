@@ -614,6 +614,8 @@ const server = createServer((socket) => {
     ) {
       liveChildren--;
       socket.end();
+      // The other child may already have ended, so this can be the last one.
+      if (liveChildren === 0) setTimeout(endDebuggee, 20);
       return;
     }
     if (
