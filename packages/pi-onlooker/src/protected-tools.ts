@@ -1,8 +1,7 @@
-import { createReadStream } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { lstat, open, readdir, realpath, stat, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
+import { contentText } from "@earendil-works/pi-ai";
 import {
   createFindToolDefinition,
   createGrepToolDefinition,
@@ -10,9 +9,12 @@ import {
   createReadToolDefinition,
   defineTool,
   truncateLine,
+  type ReadOperations,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { isMissingFileError } from "pi-hl-utils/errors";
+
+import { isOnlyName, openFlags } from "./opened-file.js";
 
 /** Directories whose content is credentials or VCS internals (remote URLs can hold tokens). */
 const deniedDirectories = new Set([".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker"]);
@@ -45,17 +47,88 @@ function deniedPath(rootRelative: string): boolean {
   return deniedExtensions.test(name) || deniedStems.test(name);
 }
 
+const chunkSize = 64 * 1024;
+
+/** An open file's bytes, up to its size at the start, so a growing file still ends. */
+async function* fileChunks(file: FileHandle): AsyncGenerator<Buffer> {
+  const { size } = await file.stat();
+  for (let position = 0; position < size;) {
+    const length = Math.min(chunkSize, size - position);
+    const { bytesRead, buffer } = await file.read(Buffer.alloc(length), 0, length, position);
+    if (!bytesRead) return;
+    position += bytesRead;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
+function isAnimatedPng(ascii: string): boolean {
+  const animation = ascii.indexOf("acTL");
+  return animation >= 0 && animation < ascii.indexOf("IDAT");
+}
+
+/** A BITMAPINFOHEADER or later, with its one colour plane: text can start with "BM" too. */
+function isBmp(head: Buffer): boolean {
+  if (head.length < 30 || head.toString("latin1", 0, 2) !== "BM") return false;
+  const headerSize = head.readUInt32LE(14);
+  return headerSize >= 40 && headerSize <= 124 && head.readUInt16LE(26) === 1;
+}
+
+/** The image types Pi's read tool attaches. Pi does not export its own detection. */
+function imageMimeType(head: Buffer): string | undefined {
+  const ascii = head.toString("latin1");
+  if (ascii.startsWith("\xff\xd8\xff") && head[3] !== 0xf7) return "image/jpeg";
+  if (ascii.startsWith("\x89PNG\r\n\x1a\n\0\0\0\rIHDR"))
+    return isAnimatedPng(ascii) ? undefined : "image/png";
+  if (/^GIF8[79]a/.test(ascii)) return "image/gif";
+  if (/^RIFF[\s\S]{4}WEBP/.test(ascii)) return "image/webp";
+  return isBmp(head) ? "image/bmp" : undefined;
+}
+
+/** Pi's read operations on one open file: the path was checked, so nothing opens it again. */
+function readOperations(file: FileHandle): ReadOperations {
+  return {
+    access: async () => {},
+    readFile: () => file.readFile(),
+    createReadStream: () => fileChunks(file),
+    detectImageMimeType: async () => {
+      const { bytesRead, buffer } = await file.read(Buffer.alloc(4100), 0, 4100, 0);
+      return imageMimeType(buffer.subarray(0, bytesRead));
+    },
+  };
+}
+
+/** Ripgrep decodes a file by its byte order mark, and drops the mark. */
+function decoderFor(head: Buffer): TextDecoder {
+  if (head[0] === 0xff && head[1] === 0xfe) return new TextDecoder("utf-16le");
+  if (head[0] === 0xfe && head[1] === 0xff) return new TextDecoder("utf-16be");
+  return new TextDecoder();
+}
+
+/** The line numbers a search result shows, by each path its lines could start with. */
+function shownLines(text: string): Map<string, Set<number>> {
+  const shown = new Map<string, Set<number>>();
+  for (const line of text.split("\n")) {
+    for (const match of line.matchAll(/[:-](\d+)[:-] /g)) {
+      const candidate = line.slice(0, match.index);
+      const number = Number(match[1]);
+      if (!Number.isSafeInteger(number) || number < 1) continue;
+      const positions = shown.get(candidate) ?? new Set<number>();
+      positions.add(number);
+      shown.set(candidate, positions);
+    }
+  }
+  return shown;
+}
+
 /** Keep only requested LF-delimited previews; an unmatched giant line must not be buffered. */
 async function grepSourceLines(
-  path: string,
+  file: FileHandle,
   positions: Set<number>,
   previewSize: number,
   signal?: AbortSignal,
 ): Promise<Map<number, string>> {
   const result = new Map<number, string>();
-  const input = createReadStream(path, { signal });
-  const chunks: AsyncIterable<Uint8Array> = input;
-  const decoder = new StringDecoder("utf8");
+  let decoder: TextDecoder | undefined;
   const last = Math.max(...positions);
   let number = 1;
   let prefix = "";
@@ -73,24 +146,23 @@ async function grepSourceLines(
     }
     return number > last;
   }
-  try {
-    for await (const chunk of chunks) {
-      signal?.throwIfAborted();
-      const text = decoder.write(chunk);
-      if (consumeChunk(text)) break;
-    }
-    if (number <= last && positions.has(number))
-      result.set(number, truncateLine((prefix + decoder.end()).replace(/\r$/u, "")).text);
-    return result;
-  } finally {
-    input.destroy();
+  for await (const chunk of fileChunks(file)) {
+    signal?.throwIfAborted();
+    decoder ??= decoderFor(chunk);
+    if (consumeChunk(decoder.decode(chunk, { stream: true }))) break;
   }
+  if (number <= last && positions.has(number)) {
+    const text = prefix + (decoder?.decode() ?? "");
+    result.set(number, truncateLine(text.replace(/\r$/u, "")).text);
+  }
+  return result;
 }
 
 /**
  * Pi's read-only tools confined to one project root. Every path, including each file a search
  * returns, is resolved through symlinks and must stay inside the root and outside the denylist.
  * The observed journal is excluded even inside the root: it can contain context-excluded output.
+ * File text comes from the one open file that passed the checks: a path can change after them.
  */
 export function createProtectedReadTools(
   root: string,
@@ -123,6 +195,39 @@ export function createProtectedReadTools(
     const canonical = await permitted(resolve(root, input ?? "."));
     if (!canonical) throw new Error(`Onlooker cannot read ${input ?? "."}`);
     return canonical;
+  }
+
+  /** The open file when its path is permitted and still names it, else undefined. */
+  async function openPermitted(path: string): Promise<FileHandle | undefined> {
+    const real = await permitted(path);
+    if (!real) return undefined;
+    const file = await open(real, openFlags).catch(() => undefined);
+    if (!file) return undefined;
+    let safe = false;
+    try {
+      safe =
+        (await permitted(real)) === real &&
+        isOnlyName(await file.stat({ bigint: true }), await lstat(real, { bigint: true }));
+    } catch {
+      // The path changed again: refuse it.
+    } finally {
+      if (!safe) await file.close();
+    }
+    return safe ? file : undefined;
+  }
+
+  /** What `use` makes of the permitted open file, else undefined. */
+  async function withPermitted<T>(
+    path: string,
+    use: (file: FileHandle) => Promise<T>,
+  ): Promise<T | undefined> {
+    const file = await openPermitted(path);
+    if (!file) return undefined;
+    try {
+      return await use(file);
+    } finally {
+      await file.close();
+    }
   }
 
   /** Keep result lines whose path resolves to a permitted file, plus Pi's trailing notice. */
@@ -166,8 +271,14 @@ export function createProtectedReadTools(
     defineTool({
       ...read,
       async execute(id, params, signal, onUpdate, ctx) {
-        const path = await checked(params.path);
-        return read.execute(id, { ...params, path }, signal, onUpdate, ctx);
+        const result = await withPermitted(resolve(root, params.path), (file) => {
+          const opened = createReadToolDefinition(root, {
+            operations: readOperations(file),
+          });
+          return opened.execute(id, params, signal, onUpdate, ctx);
+        });
+        if (!result) throw new Error(`Onlooker cannot read ${params.path}`);
+        return result;
       },
     }),
     defineTool({
@@ -175,28 +286,21 @@ export function createProtectedReadTools(
       async execute(id, params, signal, _onUpdate, ctx) {
         const path = await checked(params.path);
         const directory = (await stat(path)).isDirectory();
+        // Refuse a forbidden file before searching it. Ripgrep then opens the path itself, so its
+        // lines are checked like those of a directory search; they name the file by its basename.
+        if (!directory && !(await withPermitted(path, async () => true)))
+          throw new Error(`Onlooker cannot read ${params.path}`);
+        const base = directory ? path : dirname(path);
         const result = await grep.execute(id, { ...params, path }, signal, undefined, ctx);
-        // A single-file search was already checked and prints only its basename.
-        if (!directory) return result;
         // `path:12: text` for matches, `path-12- text` for context lines.
         const prefixes = (line: string) =>
           [...line.matchAll(/[:-]\d+[:-] /g)].map((match) => line.slice(0, match.index));
         // Filenames can contain newlines: prove the text belongs to the permitted file,
         // rather than trusting a human-formatted path prefix from a denied file.
-        const wanted = new Map<string, Set<number>>();
-        for (const block of result.content) {
-          if (block.type !== "text") continue;
-          for (const line of block.text.split("\n")) {
-            for (const match of line.matchAll(/[:-](\d+)[:-] /g)) {
-              const candidate = line.slice(0, match.index);
-              const number = Number(match[1]);
-              if (!Number.isSafeInteger(number) || number < 1) continue;
-              const positions = wanted.get(candidate) ?? new Set<number>();
-              positions.add(number);
-              wanted.set(candidate, positions);
-            }
-          }
-        }
+        const shown = contentText(result.content);
+        const wanted = shownLines(shown);
+        // Without a numbered line, a single-file result holds only Pi's own "No matches found".
+        if (!directory && !wanted.size) return { ...result, details: undefined };
         const verified = new Map<string, Map<number, string>>();
         const verify = async (line: string, candidate: string) => {
           const match = /^[:-](\d+)[:-] ([\s\S]*)$/u.exec(line.slice(candidate.length));
@@ -204,16 +308,10 @@ export function createProtectedReadTools(
           if (!match || !positions) return false;
           let source = verified.get(candidate);
           if (!source) {
-            const previewSize =
-              Math.max(
-                ...result.content.map((block) => (block.type === "text" ? block.text.length : 0)),
-              ) + 1;
-            source = await grepSourceLines(
-              await checked(resolve(path, candidate)),
-              positions,
-              previewSize,
-              signal,
+            source = await withPermitted(resolve(base, candidate), (file) =>
+              grepSourceLines(file, positions, shown.length + 1, signal),
             );
+            if (!source) return false;
             verified.set(candidate, source);
           }
           return source.get(Number(match[1])) === match[2];
@@ -226,7 +324,7 @@ export function createProtectedReadTools(
               item.type === "text"
                 ? {
                     ...item,
-                    text: await filterLines(item.text, prefixes, path, verify),
+                    text: await filterLines(item.text, prefixes, base, verify),
                   }
                 : item,
             ),
