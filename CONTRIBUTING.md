@@ -4,9 +4,10 @@ Small, focused contributions are welcome. Discuss a large behavior change in an 
 
 ## Setup
 
-You need Node.js 22.19 or later. Install `fd` and `rg` (ripgrep) for Onlooker tests. CI sets `PI_OFFLINE=1` to prevent Pi from downloading missing tools. Corepack installs the pnpm version of `package.json`. The `fetch-vscode-js-debug.mjs` script downloads the pinned vscode-js-debug release that the pi-hl-dap tests use, and checks its hash.
+Use Node.js 26 LTS, the only version that CI tests. Install `fd` and `rg` (ripgrep) for Onlooker tests. CI sets `PI_OFFLINE=1` to prevent Pi from downloading missing tools. Node.js 26 does not include Corepack, which installs the pnpm version of `package.json`. The `fetch-vscode-js-debug.mjs` script downloads the pinned vscode-js-debug release that the pi-hl-dap tests use, and checks its hash.
 
 ```bash
+npm install --global corepack@0.37.0
 corepack enable pnpm
 pnpm install
 node packages/pi-hl-dap/scripts/fetch-vscode-js-debug.mjs
@@ -23,7 +24,7 @@ Lint rules apply to source and tests alike, including the `typescript/no-unsafe-
 
 Each package must declare `"type": "module"` in its `package.json`; otherwise, TypeScript `NodeNext` treats its `.ts` files as CommonJS and rejects `import` and `export`.
 
-`.github/workflows/ci.yml` runs `pnpm run verify` on Node 22 and 24, checks that every package targets exactly Pi 1.12.0, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
+`.github/workflows/ci.yml` runs `pnpm run verify` on Node 26 LTS, checks that every package targets exactly Pi 1.12.0, and audits the workflows with zizmor. It runs on pull requests and on pushes to `main`.
 
 ## Rules
 
