@@ -347,7 +347,7 @@ describe("DapConnection", () => {
     const client = await createClient();
 
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.array(fc.integer({ min: 1, max: 32 }), {
           minLength: 1,
           maxLength: 12,
