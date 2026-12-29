@@ -240,6 +240,8 @@ export default function onlooker(pi: ExtensionAPI): void {
               warn(noticeText(displayName, `paused: ${message}`));
             },
             onStateChange: publishState,
+            // The Onlooker Session is separate, so Pi's own totals count it only through these entries.
+            onUsage: (usage) => pi.appendUsage({ kind: "onlooker", ...usage }),
           },
         );
       setAskToolAvailable(settings.enabled);

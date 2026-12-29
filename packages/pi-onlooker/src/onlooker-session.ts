@@ -10,6 +10,7 @@ import type {
   ExtensionFactory,
   SessionManager,
   ToolDefinition,
+  UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -18,12 +19,17 @@ import { onlookerGuidance } from "./onlooker-guidance.js";
 import { onlookerPrompt, type OnlookerConfig } from "./onlooker-settings.js";
 import { createProtectedReadTools } from "./protected-tools.js";
 
+/** What one billed response used, and the model that served it. */
+export type OnlookerUsage = Pick<UsageRecord, "provider" | "model" | "usage">;
+
 /** Fresh factories and native services; the observed session supplies data, never bound handlers. */
 export interface OnlookerSessionOptions {
   config: OnlookerConfig;
   adviceTool: ToolDefinition;
   controlExtension?: ExtensionFactory;
   signal?: AbortSignal;
+  /** Called once per billed response, including failed and cancelled ones. */
+  onUsage?: (usage: OnlookerUsage) => void;
 }
 
 const roleSchema = Type.Object({
@@ -171,14 +177,28 @@ async function buildOnlookerSession(
     // session reuses this stream function and sets `cacheRetention: "none"` on its summary
     // call on purpose, so a retention the caller chose is never overridden.
     const onlookerStream = created.session.agent.streamFunction;
-    created.session.agent.streamFunction = (requestModel, context, streamOptions) => {
+    // Reviews, consultations and compactions all pass here, and Pi journals no usage for a
+    // compaction that fails, so usage is read from each response rather than from the journal.
+    created.session.agent.streamFunction = async (requestModel, context, streamOptions) => {
       const cacheRetention = streamOptions?.cacheRetention ?? onlookerCacheRetention(requestModel);
-      return onlookerStream(
+      const stream = await onlookerStream(
         requestModel,
         context,
         cacheRetention ? { ...streamOptions, cacheRetention } : streamOptions,
       );
+      void stream.result().then(({ provider, model: requested, responseModel, usage }) => {
+        const { input, output, cacheRead, cacheWrite, cost } = usage;
+        if (input + output + cacheRead + cacheWrite > 0 || cost.total > 0)
+          options.onUsage?.({ provider, model: responseModel ?? requested, usage });
+      });
+      return stream;
     };
+    // Pi's cache warmer calls the provider directly and journals what it used.
+    created.session.subscribe((event) => {
+      if (event.type !== "entry_appended" || event.entry.type !== "usage") return;
+      const { provider, model: warmed, usage } = event.entry;
+      options.onUsage?.({ provider, model: warmed, usage });
+    });
     return { ...created, services, diagnostics: services.diagnostics };
   };
   const runtime = await piSdk.createAgentSessionRuntime(factory, {

@@ -136,7 +136,7 @@ Write what the Onlooker should watch for in an `ONLOOKER.md` file. The agent nev
 
 ### Cost
 
-Each Review can make several paid requests to the Onlooker model. Each request resends its active private history; cache savings depend on the provider. Seed and compaction budgets are estimates, not spending caps. To pay less: `reviewEvery: "request"`, a cheaper `model`, or a lower `thinkingLevel`. `/onlooker status` shows, separately for Reviews, consultations and compactions: model calls, input, cache and output tokens, cost and time. It also counts the observed messages the Onlooker did not see in full.
+Each Review can make several paid requests to the Onlooker model. Each request resends its active private history; cache savings depend on the provider. Seed and compaction budgets are estimates, not spending caps. To pay less: `reviewEvery: "request"`, a cheaper `model`, or a lower `thinkingLevel`. `/onlooker status` shows, separately for Reviews, consultations and compactions: model calls, input, cache and output tokens, cost and time. Pi's footer and `/session` totals include this spending, and that of keeping the Onlooker's prompt cache warm. It also counts the observed messages the Onlooker did not see in full.
 
 ### Privacy and access
 
