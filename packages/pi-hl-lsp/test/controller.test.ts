@@ -69,7 +69,30 @@ async function controller(
   };
   const instance = new LspController(cwd, settings, trusted);
   onTestFinished(() => instance.dispose());
-  return { instance, file, spawnLog };
+  return { instance, file, spawnLog, settings };
+}
+
+// Finish startup before the tested query, so a short limit covers that query only. No document is opened.
+async function startedController(...options: Parameters<typeof controller>) {
+  const state = await controller(...options);
+  const preparation = new AbortController();
+  const initialize = vi.spyOn(LanguageServer.prototype, "initialize");
+  const query = state.instance.query("hover", state.file, position, preparation.signal);
+  await Promise.all([
+    expect(query).rejects.toThrow("startup only"),
+    vi
+      .waitFor(() => expect(initialize).toHaveBeenCalledOnce(), { interval: 1 })
+      .then(() => {
+        preparation.abort(new Error("startup only"));
+      }),
+  ]);
+  await initialize.mock.results[0]?.value;
+  initialize.mockRestore();
+  const status = await state.instance.serverStatus();
+  expect("servers" in status && status.servers.flatMap((server) => server.instances)).toMatchObject(
+    [{ state: "running", openDocuments: 0 }],
+  );
+  return state;
 }
 
 function waitForPush(spawnLog: string, file: string) {
@@ -250,7 +273,7 @@ it("reports a new error after more warnings than are shown", async () => {
 });
 
 it("answers with a timeout whose half and tenth are not whole milliseconds", async () => {
-  const { instance, file } = await controller("normal", true, true, {
+  const { instance, file } = await startedController("normal", true, true, {
     timeoutMs: 3001,
   });
   expect(await instance.query("hover", file, { line: 1, column: 7 })).toMatchObject({
@@ -616,7 +639,7 @@ it("resolves a versioned publication without waiting for the settle period", asy
 });
 
 it("answers from a pull the server offers, without waiting for a push", async () => {
-  const { instance, file, spawnLog } = await controller("pull-static", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-static", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -628,7 +651,7 @@ it("answers from a pull the server offers, without waiting for a push", async ()
 });
 
 it("pulls once the server registers the pull method after initialization", async () => {
-  const { instance, file, spawnLog } = await controller("pull-dynamic", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-dynamic", true, true, {
     timeoutMs: 3000,
   });
   await instance.query("hover", file, { line: 1, column: 7 });
@@ -640,9 +663,14 @@ it("pulls once the server registers the pull method after initialization", async
 });
 
 it("pulls when the server registers the pull method in reply to the first open", async () => {
-  const { instance, file, spawnLog } = await controller("pull-late-registration", true, true, {
-    timeoutMs: 3000,
-  });
+  const { instance, file, spawnLog } = await startedController(
+    "pull-late-registration",
+    true,
+    true,
+    {
+      timeoutMs: 3000,
+    },
+  );
   expect(await instance.query("diagnostics", file)).toMatchObject({
     evidence: "revision_correlated",
     diagnostics: [{ code: "E0308" }],
@@ -651,7 +679,7 @@ it("pulls when the server registers the pull method in reply to the first open",
 });
 
 it("keeps an empty pull provisional, so a push inside the quiet window is reported", async () => {
-  const { instance, file, spawnLog } = await controller("pull-empty-then-push", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-empty-then-push", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -662,9 +690,14 @@ it("keeps an empty pull provisional, so a push inside the quiet window is report
 });
 
 it("pulls again when the server asks for a refresh after an empty pull", async () => {
-  const { instance, file, spawnLog } = await controller("pull-empty-then-refresh", true, true, {
-    timeoutMs: 3000,
-  });
+  const { instance, file, spawnLog } = await startedController(
+    "pull-empty-then-refresh",
+    true,
+    true,
+    {
+      timeoutMs: 3000,
+    },
+  );
   expect(await instance.query("diagnostics", file)).toMatchObject({
     evidence: "revision_correlated",
     diagnostics: [{ code: "E0308" }],
@@ -685,7 +718,7 @@ it("waits for an open progress token before settling an empty pull, then reports
 });
 
 it("reports a server still working, not a clean file, when a progress token stays open", async () => {
-  const { instance, file } = await controller("pull-progress-forever", true, true, {
+  const { instance, file } = await startedController("pull-progress-forever", true, true, {
     timeoutMs: 1500,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -697,7 +730,7 @@ it("reports a server still working, not a clean file, when a progress token stay
 });
 
 it("reports a server still working when the pull is cancelled and a progress token stays open", async () => {
-  const { instance, file } = await controller("pull-progress-forever-cancel", true, true, {
+  const { instance, file } = await startedController("pull-progress-forever-cancel", true, true, {
     timeoutMs: 1500,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -732,7 +765,7 @@ it("joins a push that follows a non-empty pull made after a refresh", async () =
 it("reports a server still working when activity never pauses for the quiet window", async () => {
   const timers = () => process.getActiveResourcesInfo().filter((type) => type === "Timeout").length;
   const before = timers();
-  const { instance, file } = await controller("pull-progress-chatter", true, true, {
+  const { instance, file } = await startedController("pull-progress-chatter", true, true, {
     timeoutMs: 2000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -812,7 +845,7 @@ function unblockReaders(fifo: string) {
 it.skipIf(process.platform === "win32")(
   "does not open named pipes that a publication names",
   async () => {
-    const { instance, file } = await controller("publish-fifos", true, true, {
+    const { instance, file } = await startedController("publish-fifos", true, true, {
       timeoutMs: 3000,
     });
     const fifos = Array.from({ length: 8 }, (_, index) => join(file, "..", `fifo${index}.ts`));
@@ -831,7 +864,7 @@ it.skipIf(process.platform === "win32")(
 );
 
 async function publishMany(mode = "publish-many") {
-  const { instance, file } = await controller(mode, true, true, {
+  const { instance, file } = await startedController(mode, true, true, {
     timeoutMs: 3000,
   });
   const target = join(await directory(), "outside.ts");
@@ -878,7 +911,7 @@ it("does not keep an older read of a file whose newer publication was dropped", 
 });
 
 it("forgets a kept publication of a file whose newer publication was dropped", async () => {
-  const { instance, file } = await controller("publish-kept-past-limit", true, true, {
+  const { instance, file } = await startedController("publish-kept-past-limit", true, true, {
     timeoutMs: 3000,
   });
   const other = join(file, "..", "other.ts");
@@ -972,9 +1005,14 @@ it("ignores a publication from before an edit when the edit is undone", async ()
 });
 
 it("does not settle while a progress token opened inside the quiet window stays open", async () => {
-  const { instance, file, spawnLog } = await controller("pull-progress-open-late", true, true, {
-    timeoutMs: 5000,
-  });
+  const { instance, file, spawnLog } = await startedController(
+    "pull-progress-open-late",
+    true,
+    true,
+    {
+      timeoutMs: 5000,
+    },
+  );
   const started = performance.now();
   expect(await instance.query("diagnostics", file)).toMatchObject({
     outcome: "completed",
@@ -986,7 +1024,7 @@ it("does not settle while a progress token opened inside the quiet window stays 
 });
 
 it("settles a progress-only clean file one quiet window after the last progress end, without a second wait", async () => {
-  const { instance, file } = await controller("pull-progress-clean", true, true, {
+  const { instance, file } = await startedController("pull-progress-clean", true, true, {
     timeoutMs: 5000,
   });
   for (let call = 0; call < 2; call += 1) {
@@ -1013,7 +1051,7 @@ it("reports a clean file from a pull-only server after the quiet window", async 
 });
 
 it("drops a withdrawn push error when the pull is empty for the same version", async () => {
-  const { instance, file, spawnLog } = await controller("pull-withdrawn", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-withdrawn", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1026,7 +1064,7 @@ it("drops a withdrawn push error when the pull is empty for the same version", a
 });
 
 it("lists the pulled item and the pushed item for the same version", async () => {
-  const { instance, file } = await controller("pull-and-push", true, true, {
+  const { instance, file } = await startedController("pull-and-push", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1037,7 +1075,7 @@ it("lists the pulled item and the pushed item for the same version", async () =>
 });
 
 it("lists an item that the pull and the push both return once", async () => {
-  const { instance, file } = await controller("pull-duplicate", true, true, {
+  const { instance, file } = await startedController("pull-duplicate", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1048,7 +1086,7 @@ it("lists an item that the pull and the push both return once", async () => {
 });
 
 it("falls back to the push path when a pull fails with an error other than cancellation", async () => {
-  const { instance, file, spawnLog } = await controller("pull-error", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-error", true, true, {
     timeoutMs: 1000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1059,7 +1097,7 @@ it("falls back to the push path when a pull fails with an error other than cance
 });
 
 it("retries a pull the server cancels, once", async () => {
-  const { instance, file, spawnLog } = await controller("pull-cancel-once", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-cancel-once", true, true, {
     timeoutMs: 3000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1070,7 +1108,7 @@ it("retries a pull the server cancels, once", async () => {
 });
 
 it("falls back to the push path when the retried pull is cancelled too", async () => {
-  const { instance, file, spawnLog } = await controller("pull-cancel-always", true, true, {
+  const { instance, file, spawnLog } = await startedController("pull-cancel-always", true, true, {
     timeoutMs: 1000,
   });
   expect(await instance.query("diagnostics", file)).toMatchObject({
@@ -1081,7 +1119,7 @@ it("falls back to the push path when the retried pull is cancelled too", async (
 });
 
 it("fails with the timeout error when the server never publishes", async () => {
-  const { instance, file } = await controller("silent", true, true, {
+  const { instance, file } = await startedController("silent", true, true, {
     timeoutMs: 1000,
   });
   await expect(instance.query("diagnostics", file)).rejects.toThrow(
@@ -1257,7 +1295,7 @@ it("waits a quiet window after progress ends before a workspace symbol query", a
 });
 
 it("sends a workspace symbol query after half the call timeout while progress never ends", async () => {
-  const { instance, file, spawnLog } = await controller("progress-stuck", true, true, {
+  const { instance, file, spawnLog } = await startedController("progress-stuck", true, true, {
     timeoutMs: 1000,
   });
   expect(
@@ -1332,10 +1370,9 @@ const launches = async (spawnLog: string) =>
 const position = { line: 1, column: 7 };
 
 it("warm: keeps the server after a request timeout", async () => {
-  const { instance, file, spawnLog } = await controller("ignore", true, true, {
-    timeoutMs: 1000,
-  });
+  const { instance, file, spawnLog, settings } = await controller("ignore");
   await instance.query("diagnostics", file);
+  settings.timeoutMs = 1000;
   await expect(instance.query("hover", file, position)).rejects.toThrow("aborted due to timeout");
   await expect(instance.query("hover", file, position)).rejects.toThrow("aborted due to timeout");
   expect(await launches(spawnLog)).toBe(1);
@@ -1675,7 +1712,7 @@ it.skipIf(process.platform === "win32")(
 it.skipIf(process.platform === "win32")(
   "does not read a FIFO target, so the definition completes before its deadline",
   async () => {
-    const { instance, file } = await controller("special-targets", true, true, {
+    const { instance, file } = await startedController("special-targets", true, true, {
       timeoutMs: 2000,
     });
     const root = join(file, "..");

@@ -5,6 +5,8 @@ import { Transcript } from "./fixtures.ts";
 
 const NOTE: Note = {
   note: "note",
+  provider: "faux",
+  model: "faux-1",
   usage: {
     input: 0,
     output: 0,
@@ -141,6 +143,87 @@ describe("BackgroundHandoff", () => {
     expect(await background.takeReady(null, t.branch())).toBeUndefined();
     background.invalidate(null, []);
     expect(jobSignal?.aborted).toBe(true);
+  });
+});
+
+describe("a note that no compaction uses", () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  async function written() {
+    const t = new Transcript();
+    const leaf = t.user("hi");
+    const unused = vi.fn<(note: Note) => void>();
+    const background = new BackgroundHandoff(() => {}, unused);
+    background.start(
+      null,
+      leaf,
+      async () => NOTE,
+      () => {},
+    );
+    await settle();
+    expect(unused).not.toHaveBeenCalled();
+    return { t, leaf, background, unused };
+  }
+
+  it("is reported once when it is cancelled", async () => {
+    const { background, unused } = await written();
+    background.cancel();
+    background.cancel();
+    expect(unused.mock.calls).toEqual([[NOTE]]);
+  });
+
+  it("is reported when it arrives after the cancellation", async () => {
+    const unused = vi.fn<(note: Note) => void>();
+    const background = new BackgroundHandoff(() => {}, unused);
+    let finish = (_: Note) => {};
+    background.start(
+      null,
+      "leaf",
+      () => new Promise((resolve) => (finish = resolve)),
+      () => {},
+    );
+    background.cancel();
+    expect(unused).not.toHaveBeenCalled();
+    finish(NOTE);
+    await settle();
+    expect(unused.mock.calls).toEqual([[NOTE]]);
+  });
+
+  it("is reported after another compaction, and after a move to another branch", async () => {
+    const first = await written();
+    first.background.invalidate(null, first.t.branch());
+    expect(first.unused).not.toHaveBeenCalled();
+    first.background.invalidate("compaction", first.t.branch());
+    expect(first.unused.mock.calls).toEqual([[NOTE]]);
+
+    const second = await written();
+    second.background.invalidate(null, []);
+    expect(second.unused.mock.calls).toEqual([[NOTE]]);
+  });
+
+  it("is not reported when a compaction carries it", async () => {
+    const { background, unused } = await written();
+    background.markUsed();
+    background.cancel();
+    expect(unused).not.toHaveBeenCalled();
+  });
+
+  it("stays available, or is reported once, when its compaction is not saved", async () => {
+    const kept = await written();
+    kept.background.markUsed()();
+    expect(kept.unused).not.toHaveBeenCalled();
+    expect(await kept.background.takeReady(null, kept.t.branch())).toEqual({
+      ...NOTE,
+      leafId: kept.leaf,
+    });
+    kept.background.cancel();
+    expect(kept.unused.mock.calls).toEqual([[NOTE]]);
+
+    const gone = await written();
+    const discard = gone.background.markUsed();
+    gone.background.cancel();
+    discard();
+    expect(gone.unused.mock.calls).toEqual([[NOTE]]);
   });
 });
 

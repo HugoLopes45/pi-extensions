@@ -1,9 +1,9 @@
-import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
-export interface Note {
+import type { Spending } from "./note.ts";
+
+export interface Note extends Spending {
   note: string;
-  usage: Usage;
 }
 
 export interface BackgroundNote extends Note {
@@ -18,18 +18,25 @@ interface Job {
   controller: AbortController;
   note: Promise<Note | undefined>;
   settled: boolean;
-  /** Whether the job settled with a note. */
-  ready: boolean;
+  /** The note, once the job settled with one. */
+  written: Note | undefined;
+  /** Whether a compaction carries the note, and so its cost. */
+  used: boolean;
 }
 
 /** One speculative handoff note per compaction epoch, written while the agent keeps working. */
 export class BackgroundHandoff {
   #job: Job | undefined;
   readonly #onSettle: () => void;
+  readonly #onUnused: (note: Note) => void;
 
-  /** `onSettle` runs when the current job finishes, with or without a note. */
-  constructor(onSettle: () => void = () => {}) {
+  /**
+   * `onSettle` runs when the current job finishes, with or without a note. `onUnused` gets each
+   * written note that no compaction used. Neither may throw.
+   */
+  constructor(onSettle: () => void = () => {}, onUnused: (note: Note) => void = () => {}) {
     this.#onSettle = onSettle;
+    this.#onUnused = onUnused;
   }
 
   /** Starts a job unless one already ran in this epoch. */
@@ -49,7 +56,9 @@ export class BackgroundHandoff {
       })
       .then((result) => {
         job.settled = true;
-        job.ready = result !== undefined;
+        job.written = result;
+        // Cancelled too late to stop the request: `cancel` found no note to report.
+        if (result && this.#job !== job) this.#onUnused(result);
         return result;
       });
     // Apart from `note`, so the listener cannot fail the note. The listener must not throw.
@@ -62,7 +71,8 @@ export class BackgroundHandoff {
       controller,
       note,
       settled: false,
-      ready: false,
+      written: undefined,
+      used: false,
     };
     this.#job = job;
     return true;
@@ -92,7 +102,7 @@ export class BackgroundHandoff {
     const job = this.#job;
     if (job?.epoch !== epoch) return undefined;
     if (!job.settled) return "writing";
-    return job.ready ? "ready" : undefined;
+    return job.written ? "ready" : undefined;
   }
 
   /** Returns a finished note only when it still covers a prefix of the branch. */
@@ -123,9 +133,25 @@ export class BackgroundHandoff {
     }
   }
 
+  /**
+   * The compaction that carries the current note also carries its cost. Call the result when that
+   * compaction is not saved: the note can then be used again, or is reported as unused.
+   */
+  markUsed(): () => void {
+    const job = this.#job;
+    if (!job) return () => {};
+    job.used = true;
+    return () => {
+      job.used = false;
+      if (this.#job !== job && job.written) this.#onUnused(job.written);
+    };
+  }
+
   cancel(): void {
-    this.#job?.controller.abort();
+    const job = this.#job;
     this.#job = undefined;
+    job?.controller.abort();
+    if (job?.written && !job.used) this.#onUnused(job.written);
   }
 }
 
