@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+### Minor Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Leave Claude output that broke a tool's schema to Pi's own retry. It no longer changes the model or starts a cooldown.
+
 ## 0.2.0
 
 ### Minor Changes

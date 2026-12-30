@@ -1,5 +1,19 @@
 # pi-hl-lsp
 
+## 3.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Every tool now says whether it reads, stops a server or edits files. The Onlooker no longer starts a separate review for a successful turn that only consulted language servers; an error still starts one.
+
+  The reading tools edit nothing themselves, but they can start an approved server, which can run project code or write files. Your consent for this comes from `allowProjectExecution`. A permission extension that relies on the read-only hint will no longer ask before these calls.
+
+- Follow Pi 1.12.0's file paths. A leading `@` and Unicode spaces are part of the name, so the LSP extension formats and checks only the file that Pi changed, and the Onlooker opens the file it was asked for.
+
 ## 2.0.1
 
 ### Patch Changes

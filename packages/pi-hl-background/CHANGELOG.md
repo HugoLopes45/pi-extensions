@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
+### Patch Changes
+
+- Stop calling a Background job `running` once all its files are gone, for example after macOS cleaned `/tmp`. The list shows `files deleted, result unknown`, the job takes no slot, and `/bg` can remove it. Its command may still be running, so you can still stop it as long as its folder exists. Stopping a job whose folder was deleted now says so.
+- Keep the other Background jobs running when the folder or log of one job can no longer be written. That error ended the process shared by every job of the session, so none of them recorded a result. A foreground command whose folder is deleted now fails with a clear error instead of waiting forever, and a log with missing output says so. If missing output cannot be noted in the log, or the result cannot be saved, the job shows `worker lost` instead of a success or an endless wait.
+- Tell the agent once when Pi can no longer follow a running Background job, for example because its folder or log was deleted. Before, only you saw `monitoring lost`, while the agent kept waiting for a result. The message says that the result is unknown and that the command may still be running, unless the job was stopped or recorded its result first. A job that lost only its log can still be stopped after you reopen the session. A session that cannot be written no longer ends Pi when a job finishes: the result is reported when you reopen the session. The same holds when Pi stops before it saves the message that wakes the agent. An error from a file watcher that already started no longer ends the monitoring: the job stays followed and its real result arrives within about a second.
+- Tell the agent about jobs that ended while Pi was closed, including lost workers and jobs whose folder is gone or no longer private to you. It learns the result with your next prompt, without a new turn.
+
 ## 1.1.2
 
 ### Patch Changes
