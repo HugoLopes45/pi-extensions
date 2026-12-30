@@ -11,7 +11,7 @@ import { errorText } from "pi-hl-utils/errors";
 import { isRecord } from "pi-hl-utils/record";
 import { formatDuration, joinInline, statusMark, widgetLines } from "pi-hl-utils/ui";
 
-import { observe, recoverWorker, status, stopRequested, tail } from "./job.js";
+import { expired, observe, recoverWorker, status, stopRequested, tail } from "./job.js";
 
 export const key = "pi-hl-background";
 const reported = key + "-reported";
@@ -313,7 +313,9 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     }
     try {
       const result = status(dir);
-      if (result !== "running") notices.set(dir, { ...notice, result, lost: false });
+      // Deleted files say nothing about the end of the command, so the job stays lost.
+      if (result !== "running" && result !== expired)
+        notices.set(dir, { ...notice, result, lost: false });
     } catch {
       // An unreadable result leaves the job lost.
     }
@@ -348,7 +350,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     function check() {
       try {
         const result = status(dir);
-        if (result === "running") {
+        // Files that disappear from a followed job are a loss. Reading its log reports it.
+        if (result === "running" || result === expired) {
           active.get(id)?.display.refresh();
           return;
         }
@@ -374,7 +377,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
           return;
         }
         resumed.push({ id, result });
-        notices.set(dir, { id, result, wake: undefined });
+        if (result === expired) tellLost(dir, { id, result: "files deleted" }, undefined);
+        else notices.set(dir, { id, result, wake: undefined });
         return;
       }
     }

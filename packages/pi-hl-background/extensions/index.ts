@@ -16,6 +16,7 @@ import { Value } from "typebox/value";
 import {
   supervisor,
   clean,
+  expired,
   status,
   tail,
   foreground,
@@ -311,9 +312,11 @@ export default function background(pi: ExtensionAPI) {
     return result + " " + dir + "/output\n" + output;
   }
   function remove(dir: string, index: number, ctx: ExtensionContext) {
-    if (!owned(dir, ctx.sessionManager.getSessionId()) || status(dir) === "running") return;
+    const session = ctx.sessionManager.getSessionId();
+    const missing = unusable(dir, session) === "missing";
+    if ((!missing && !owned(dir, session)) || status(dir) === "running") return;
     observer?.seen(dir, index + 1);
-    clean(dir);
+    if (!missing) clean(dir);
     jobs[index] = undefined;
   }
   pi.registerCommand("bg", {
@@ -325,6 +328,7 @@ export default function background(pi: ExtensionAPI) {
   });
   function chooseAction(ctx: ExtensionContext, selected: string, state: string | undefined) {
     if (!state) return "Show output";
+    if (state === expired) return ctx.ui.select(selected, ["Show output", "Stop", "Remove"]);
     return ctx.ui.select(selected, ["Show output", state === "running" ? "Stop" : "Remove"]);
   }
   async function showJobs(ctx: ExtensionContext) {
@@ -343,7 +347,11 @@ export default function background(pi: ExtensionAPI) {
     const action = await chooseAction(ctx, selected, state);
     if (action === "Show output") ctx.ui.notify(details(dir, index + 1, "user"));
     if (action === "Stop" && (await ctx.ui.confirm("Stop job?", selected))) stop(dir);
-    if (action === "Remove" && (await ctx.ui.confirm("Remove finished job and log?", selected))) {
+    const question =
+      state === expired
+        ? "Remove job? Its command may still be running."
+        : "Remove finished job and log?";
+    if (action === "Remove" && (await ctx.ui.confirm(question, selected))) {
       remove(dir, index, ctx);
     }
   }
