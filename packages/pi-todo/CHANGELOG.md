@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
 ## 1.1.0
 
 ### Minor Changes

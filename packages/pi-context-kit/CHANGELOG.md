@@ -2,6 +2,21 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
+### Minor Changes
+
+- Count the handoff notes and summaries that pi-context-kit requests but does not use in Pi's token and cost totals, when the provider reports their usage. A request that failed, was stopped, came too late or was too long to use was missing, because Pi counts only the ones that a saved compaction carries. Those now appear under their model in `/session`. A request still in progress at `/reload` or when the session closes is not counted.
+
+### Patch Changes
+
+- Handoff notes and the summaries of `soft` are less likely to be cut short. These summaries use at most medium thinking, or the next higher level if the model has no medium. Handoff notes do the same on models that keep the cached conversation when the thinking level changes, such as Claude Opus 5.6 with the Anthropic provider. pi-context-kit now skips a request when its estimates leave too little room for a useful text, below the threshold or in the model's window. Pi's working line now shows when the agent waits for a compaction.
+- `recall` is now marked read-only. Permission extensions can use this hint, and the Onlooker no longer starts a separate review for a successful turn that only recalled earlier text; an error still starts one.
+
 ## 1.0.1
 
 ### Patch Changes

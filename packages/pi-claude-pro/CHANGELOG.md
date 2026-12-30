@@ -2,6 +2,12 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 3.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
 ## 2.0.0
 
 ### Major Changes

@@ -2,6 +2,21 @@
 
 Pi shows the entries newer than your installed version after `pi update`.
 
+## 2.0.0
+
+### Major Changes
+
+- Use Pi 1.12.0. Other Pi releases are no longer supported.
+
+### Minor Changes
+
+- Count the Onlooker's spending in Pi's footer cost and `/session` totals. Each billed response is recorded once, with the provider and model that served it, including failed and cancelled ones. Refreshes of its prompt cache count only when Pi records them: not when they fail, are cancelled, or are still running when the Onlooker's history is compacted.
+
+### Patch Changes
+
+- Close a gap in the Onlooker's read-only boundary. A file replaced between the path check and the read could expose a denied file or one outside the project. The Onlooker now reads from the one open file that it checked, and a search of a single file returns only lines found in that file. This covers a path replaced once during a read, not repeated replacements timed to each check. A denied file whose name imitates Pi's search notice can no longer show its last line. The Onlooker also refuses files with several hard links, because another name can be a denied one: with a package manager that hard-links `node_modules`, it cannot read those dependencies. It says so for a file named directly; a folder search skips such files without a message. The same rules apply to project `ONLOOKER.md` files. A folder search no longer drops matches in files that start with a byte order mark.
+- Follow Pi 1.12.0's file paths. A leading `@` and Unicode spaces are part of the name, so the LSP extension formats and checks only the file that Pi changed, and the Onlooker opens the file it was asked for.
+
 ## 1.0.1
 
 ### Patch Changes
