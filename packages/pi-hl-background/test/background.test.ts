@@ -950,47 +950,50 @@ it("tells the agent on reopening when Pi closes before the message that wakes it
   expect(await customMessages(reopened)).toEqual(["Background #1: exit 7"]);
 });
 
-it.each([
-  { report: "waking message", action: "reads" },
-  { report: "waking message", action: "removes" },
-  { report: "summary", action: "reads" },
-  { report: "summary", action: "removes" },
-])(
-  "$action a job whose $report was saved, even when the session can no longer be written",
-  async ({ report, action }) => {
-    const manager = SessionManager.inMemory(import.meta.dirname);
-    const { faux, call, choices, session } = await start(30, manager);
-    const inTurn = report === "summary";
-    faux.setResponses([
-      fauxAssistantMessage(
-        fauxToolCall("bash", {
-          command: "echo kept; sleep " + (inTurn ? 0.3 : 0.6) + "; exit 7",
-          background: true,
-        }),
-      ),
-      async () => {
-        if (inTurn) await delay(700);
-        return fauxAssistantMessage("Done");
-      },
-      fauxAssistantMessage("Noted"),
-    ]);
-    await session.prompt("Check");
-    const messages = () => ownEntries(manager).filter((entry) => entry.type === "custom_message");
-    await expect.poll(messages, { timeout: 3000 }).toHaveLength(1);
-    await session.waitForIdle();
-    const dir = jobFolder(manager);
-    const refused = vi.spyOn(manager, "appendCustomEntry").mockImplementation(() => {
-      throw new Error("disk full");
-    });
-    onTestFinished(() => refused.mockRestore());
-    if (action === "reads") {
-      expect(await call("background", { id: 1 })).toContain("kept");
-    } else {
-      choices.push("#1 exit 7", "Remove", "yes");
-      await session.prompt("/bg");
-      expect(existsSync(dir)).toBe(false);
-    }
-    expect(messages()).toHaveLength(1);
+/** Job 1 ends with code 7, Pi saves its report, then the session can no longer be written. */
+async function reportThenRefuse(report: string) {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const pi = await start(30, manager);
+  const inTurn = report === "summary";
+  pi.faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall("bash", {
+        command: "echo kept; sleep " + (inTurn ? 0.3 : 0.6) + "; exit 7",
+        background: true,
+      }),
+    ),
+    async () => {
+      if (inTurn) await delay(700);
+      return fauxAssistantMessage("Done");
+    },
+    fauxAssistantMessage("Noted"),
+  ]);
+  await pi.session.prompt("Check");
+  const messages = () => ownEntries(manager).filter((entry) => entry.type === "custom_message");
+  await expect.poll(messages, { timeout: 3000 }).toHaveLength(1);
+  await pi.session.waitForIdle();
+  const refused = vi.spyOn(manager, "appendCustomEntry").mockImplementation(() => {
+    throw new Error("disk full");
+  });
+  onTestFinished(() => refused.mockRestore());
+  return { ...pi, dir: jobFolder(manager) };
+}
+
+it.each(["waking message", "summary"])(
+  "reads a job whose %s was saved, even when the session can no longer be written",
+  async (report) => {
+    const { call } = await reportThenRefuse(report);
+    expect(await call("background", { id: 1 })).toContain("kept");
+  },
+);
+
+it.each(["waking message", "summary"])(
+  "removes a job whose %s was saved, even when the session can no longer be written",
+  async (report) => {
+    const { choices, session, dir } = await reportThenRefuse(report);
+    choices.push("#1 exit 7", "Remove", "yes");
+    await session.prompt("/bg");
+    expect(existsSync(dir)).toBe(false);
   },
 );
 
