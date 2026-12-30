@@ -137,9 +137,11 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
     );
   }
   /** Jobs whose report, or a marker that the agent needs none, is in the session. */
-  const recorded = new Set(ctx.sessionManager.getEntries().flatMap(recordedJobs));
+  function recorded() {
+    return ctx.sessionManager.getEntries().flatMap(recordedJobs);
+  }
   /** Jobs that this process does not tell again, even if Pi then fails to save their message. */
-  const delivered = new Set(recorded);
+  const delivered = new Set(recorded());
   let timer: NodeJS.Timeout | undefined;
   let revision = 0;
   /** The run failed. Another extension may still continue it, on another model for example. */
@@ -151,10 +153,8 @@ export function monitor(pi: ExtensionAPI, ctx: ExtensionContext) {
   }
   function seen(dir: string, id?: number) {
     if (id !== undefined && active.has(id)) close(id);
-    if (!recorded.has(dir)) {
-      pi.appendEntry(reported, dir);
-      recorded.add(dir);
-    }
+    // Pi can save a report long after it was sent, so the session itself says whether a marker is needed.
+    if (!recorded().includes(dir)) pi.appendEntry(reported, dir);
     delivered.add(dir);
     notices.delete(dir);
   }

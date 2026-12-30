@@ -938,16 +938,61 @@ it("tells the agent on reopening when Pi closes before the message that wakes it
   ]);
   await call("bash", { command: "sleep 0.6; exit 7", background: true });
   await waking.promise;
-  // The next Pi process sees only what the session file holds now.
-  const entries = structuredClone(manager.getEntries());
+  // The next Pi process opens its own copy of what the session file holds now.
+  const header = manager.getHeader();
+  if (!header) throw new Error("Missing session header");
+  const saved = structuredClone([header, ...manager.getEntries()]);
+  const reopened = SessionManager.inMemory(import.meta.dirname, undefined, saved);
   held.resolve();
   await close();
-  const kept = vi.spyOn(manager, "getEntries").mockReturnValue(entries);
-  onTestFinished(() => kept.mockRestore());
-  const { session } = await start(30, manager);
-  expect(JSON.stringify(session.messages.at(-1))).toContain("Background #1: exit 7");
-  expect(manager.getBranch().at(-1)).toMatchObject({ type: "custom_message" });
+  expect(ownEntries(reopened)).toMatchObject([{ type: "custom" }]);
+  expect(await customMessages(reopened)).toEqual(["Background #1: exit 7"]);
+  expect(await customMessages(reopened)).toEqual(["Background #1: exit 7"]);
 });
+
+it.each([
+  { report: "waking message", action: "reads" },
+  { report: "waking message", action: "removes" },
+  { report: "summary", action: "reads" },
+  { report: "summary", action: "removes" },
+])(
+  "$action a job whose $report was saved, even when the session can no longer be written",
+  async ({ report, action }) => {
+    const manager = SessionManager.inMemory(import.meta.dirname);
+    const { faux, call, choices, session } = await start(30, manager);
+    const inTurn = report === "summary";
+    faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("bash", {
+          command: "echo kept; sleep " + (inTurn ? 0.3 : 0.6) + "; exit 7",
+          background: true,
+        }),
+      ),
+      async () => {
+        if (inTurn) await delay(700);
+        return fauxAssistantMessage("Done");
+      },
+      fauxAssistantMessage("Noted"),
+    ]);
+    await session.prompt("Check");
+    const messages = () => ownEntries(manager).filter((entry) => entry.type === "custom_message");
+    await expect.poll(messages, { timeout: 3000 }).toHaveLength(1);
+    await session.waitForIdle();
+    const dir = jobFolder(manager);
+    const refused = vi.spyOn(manager, "appendCustomEntry").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    onTestFinished(() => refused.mockRestore());
+    if (action === "reads") {
+      expect(await call("background", { id: 1 })).toContain("kept");
+    } else {
+      choices.push("#1 exit 7", "Remove", "yes");
+      await session.prompt("/bg");
+      expect(existsSync(dir)).toBe(false);
+    }
+    expect(messages()).toHaveLength(1);
+  },
+);
 
 it("tells the agent on reopening when a message held by another extension cannot be saved", async () => {
   const manager = SessionManager.inMemory(import.meta.dirname);
