@@ -736,7 +736,7 @@ it("keeps Pi alive when it cannot save that a stopped job was lost", async () =>
   expect(notices[0]).toContain("#1: monitoring lost");
   expect(save).toHaveBeenCalledWith("pi-hl-background-reported", dirs[0]);
   save.mockRestore();
-  expect(await call("background", {})).toContain("#1 running · monitoring lost");
+  expect(await call("background", {})).toBe("#1 files deleted, result unknown");
 });
 
 it("tells the agent once, before it settles, about a job lost during its turn", async () => {
@@ -1165,7 +1165,10 @@ it("does not alert on each reopening when a reported loss cannot be written", as
 
 it("tells once on reopening that a job lost its log while Pi was closed", async () => {
   const { manager, dirs } = savedJobs(1);
-  for (const dir of dirs) rmSync(resolve(dir, "output"));
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "worker"), String(process.pid));
+    rmSync(resolve(dir, "output"));
+  }
   const { session, faux, notices, close } = await start(30, manager);
   expect(notices).toHaveLength(1);
   expect(session.messages).toMatchObject([{ role: "custom" }]);
@@ -1197,7 +1200,10 @@ it("never tells the agent that a stopped job lost its log while Pi was closed", 
 it("still shows after reopening that a running job is no longer followed", async () => {
   const { manager, dirs } = savedJobs(1);
   const { session, faux, close } = await start(30, manager);
-  for (const dir of dirs) rmSync(resolve(dir, "output"));
+  for (const dir of dirs) {
+    writeFileSync(resolve(dir, "worker"), String(process.pid));
+    rmSync(resolve(dir, "output"));
+  }
   await expect.poll(() => session.messages, { timeout: 3000 }).toHaveLength(1);
   expect(faux.state.callCount).toBe(0);
   await close();
@@ -1206,6 +1212,126 @@ it("still shows after reopening that a running job is no longer followed", async
   expect(again.notices).toEqual([]);
   for (const dir of dirs) publishResult(dir, "0");
   expect(await again.call("background", {})).toBe("#1 exit 0");
+});
+
+function empty(dir: string) {
+  for (const name of readdirSync(dir)) rmSync(resolve(dir, name));
+}
+const expired = "#1 files deleted, result unknown";
+
+it.each(["files", "folder"])(
+  "does not call a finished job running once its %s disappeared, and lets /bg remove it",
+  async (part) => {
+    const manager = SessionManager.inMemory(import.meta.dirname);
+    const { session, call, choices } = await start(30, manager);
+    await call("bash", { command: "sleep 0.4", background: true });
+    await expect.poll(() => call("background", { id: 1 })).toContain("exit 0");
+    const dir = jobFolder(manager);
+    empty(dir);
+    if (part === "folder") rmSync(dir, { recursive: true });
+    await expect.poll(() => call("background", {})).toBe(expired);
+    expect(await call("background", { id: 1 })).toBe(
+      "files deleted, result unknown (output unavailable)",
+    );
+    choices.push(expired, "Remove", "yes");
+    await session.prompt("/bg");
+    expect(existsSync(dir)).toBe(false);
+    expect(await call("background", {})).toBe("#1 unavailable");
+  },
+);
+
+it("tells once on reopening that the files of a job were deleted, without holding a slot", async () => {
+  const { manager, dirs } = savedJobs(1);
+  dirs.forEach(empty);
+  const { session, faux, notices, widget, close } = await start(30, manager, 1);
+  expect(notices).toEqual([expect.stringContaining(expired.replace("#1", "#1:"))]);
+  expect(session.messages).toMatchObject([{ role: "custom" }]);
+  expect(JSON.stringify(session.messages)).toMatch(
+    /Background #1: files deleted\. Result unknown, the command may still be running/,
+  );
+  expect(widget(80)).toEqual([]);
+  expect(faux.state.callCount).toBe(0);
+  await close();
+  const again = await start(30, manager, 1);
+  expect(again.notices).toEqual([]);
+  expect(again.session.messages).toHaveLength(1);
+  expect(await again.call("background", {})).toBe(expired);
+  expect(await again.call("bash", { command: "sleep 0.6", background: true })).toContain(
+    "Background #2",
+  );
+});
+
+it("says that a job whose folder disappeared cannot be stopped, and never calls it stopped", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, call, choices } = await start(30, manager);
+  await call("bash", { command: "sleep 0.4", background: true });
+  await expect.poll(() => call("background", { id: 1 })).toContain("exit 0");
+  rmSync(jobFolder(manager), { recursive: true });
+  expect(await call("background", { id: 1, stop: true })).toBe(
+    "Cannot stop this job: its folder was deleted. Its command may still be running.",
+  );
+  choices.push(expired, "Stop", "yes");
+  await session.prompt("/bg");
+  expect(await call("background", {})).toBe(expired);
+});
+
+it("keeps a removed job without a folder unavailable and silent after reopening", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, call, choices, close } = await start(30, manager);
+  await call("bash", { command: "sleep 0.4", background: true });
+  await expect.poll(() => session.messages.some((m) => m.role === "toolResult")).toBe(true);
+  await expect.poll(() => existsSync(resolve(jobFolder(manager), "result"))).toBe(true);
+  rmSync(jobFolder(manager), { recursive: true });
+  await expect.poll(() => call("background", {})).toBe(expired);
+  choices.push(expired, "Remove", "yes");
+  await session.prompt("/bg");
+  expect(await call("background", {})).toBe("#1 unavailable");
+  await close();
+  const before = manager.getEntries().filter((entry) => entry.type === "custom_message").length;
+  const again = await start(30, manager);
+  expect(again.notices).toEqual([]);
+  expect(await again.call("background", {})).toBe("#1 unavailable");
+  expect(manager.getEntries().filter((entry) => entry.type === "custom_message")).toHaveLength(
+    before,
+  );
+});
+
+it("still stops a running job whose files were deleted while Pi was closed", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { call, close } = await start(30, manager);
+  await call("bash", { command: "sleep 20", background: true });
+  await close();
+  empty(jobFolder(manager));
+  const again = await start(30, manager);
+  expect(await again.call("background", {})).toBe(expired);
+  await again.call("background", { id: 1, stop: true });
+  await expect.poll(() => again.call("background", {}), { timeout: 5000 }).toBe("#1 stopped");
+}, 15_000);
+
+it("keeps a job running while its own Pi runs it, even without any file", async () => {
+  const manager = SessionManager.inMemory(import.meta.dirname);
+  const { session, call, notices } = await start(30, manager);
+  await call("bash", { command: "sleep 2.5", background: true });
+  empty(jobFolder(manager));
+  await expect.poll(() => notices, { timeout: 3000 }).toHaveLength(1);
+  expect(notices[0]).toContain("#1: monitoring lost: ENOENT");
+  expect(await call("background", {})).toContain("#1 running · monitoring lost: ENOENT");
+  await expect.poll(() => call("background", {}), { timeout: 5000 }).toBe("#1 exit 0");
+  expect(session.messages.filter((m) => m.role === "custom")).toHaveLength(1);
+  expect(notices).toHaveLength(1);
+}, 15_000);
+
+it("keeps an older job with only its log, or in an unreadable folder, unconfirmed", async () => {
+  const { manager, dirs } = savedJobs(2);
+  const { call } = await start(30, manager);
+  expect(await call("background", {})).toBe("#1 running\n#2 running");
+  for (const dir of dirs.slice(1)) {
+    chmodSync(dir, 0);
+    onTestFinished(() => chmodSync(dir, 0o700));
+  }
+  const list = await call("background", {});
+  expect(list).toContain("#1 running");
+  expect(list).toContain("#2 running");
 });
 
 it("does not tell the agent about a lost job that was asked to stop", async () => {
@@ -1822,6 +1948,7 @@ it("keeps later jobs available after a saved directory loses its log", async () 
     .digest("hex")
     .slice(0, 16);
   const missing = mkdtempSync("/tmp/hl-bg-" + hash + "-");
+  writeFileSync(resolve(missing, "worker"), String(process.pid));
   session.sessionManager.appendCustomEntry("pi-hl-background", missing);
   await call("bash", { command: "echo healthy; sleep 1", background: true });
   await session.reload();

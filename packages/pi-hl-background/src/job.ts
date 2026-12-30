@@ -35,6 +35,12 @@ export type Launch = {
 /** Jobs that ended without a result, in a folder where even the loss could not be written. */
 const unrecorded = new Set<string>();
 
+/** Jobs that a worker of this process still runs, whatever happens to their files. */
+const live = new Set<string>();
+
+/** State of a job without any file left, for example after macOS cleaned /tmp. It may still run. */
+export const expired = "files deleted, result unknown";
+
 /** Jobs that this process asked to stop. Their folder, with its stop file, can disappear first. */
 const stopping = new Set<string>();
 
@@ -50,6 +56,7 @@ function launch() {
     const dir = failed ?? ended;
     if (typeof dir !== "string") return;
     active.delete(dir);
+    live.delete(dir);
     if (failed && existsSync(dir)) unrecorded.add(dir);
   });
   const ready = Promise.withResolvers<void>();
@@ -68,6 +75,7 @@ function launch() {
     clearTimeout(deadline);
     ready.reject(new Error("Cannot start the Pi Bash worker"));
     for (const dir of active) {
+      live.delete(dir);
       if (!existsSync(dir) || existsSync(join(dir, "result"))) continue;
       try {
         recordLoss(dir);
@@ -100,6 +108,7 @@ export function supervisor() {
       const dir = mkdtempSync(prefix(session));
       try {
         active.add(dir);
+        live.add(dir);
         writeFileSync(join(dir, "output"), "");
         writeFileSync(join(dir, "worker"), String(child.pid));
         const job: Launch = {
@@ -118,12 +127,15 @@ export function supervisor() {
         return dir;
       } catch (error) {
         active.delete(dir);
+        live.delete(dir);
         clean(dir);
         throw error;
       }
     },
     dispose() {
       if (worker?.child.connected) worker.child.disconnect();
+      // Nothing tells this process about the end of these jobs any more.
+      for (const dir of worker?.active ?? []) live.delete(dir);
       worker = undefined;
     },
   };
@@ -147,8 +159,17 @@ export function unusable(dir: string, session: string) {
 }
 
 export function stop(dir: string) {
-  if (status(dir) !== "running") return;
-  writeFileSync(join(dir, "stop"), "");
+  // A job without files may still run, and its worker still sees a new stop file.
+  if (!["running", expired].includes(status(dir))) return;
+  try {
+    writeFileSync(join(dir, "stop"), "");
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+    throw new Error(
+      "Cannot stop this job: its folder was deleted. Its command may still be running.",
+      { cause: error },
+    );
+  }
   stopping.add(dir);
 }
 export function stopRequested(dir: string) {
@@ -313,10 +334,20 @@ function result(dir: string) {
     throw new Error("Invalid background exit status");
   return Number(code);
 }
+function gone(path: string) {
+  try {
+    return !lstatSync(path, { throwIfNoEntry: false });
+  } catch {
+    // An unreadable folder says nothing about its files.
+    return false;
+  }
+}
 export function status(dir: string) {
   const code = result(dir);
   if (code === "timeout") return "exit 124 (timeout)";
-  return typeof code === "number" ? "exit " + code : (code ?? "running");
+  if (code !== undefined) return typeof code === "number" ? "exit " + code : code;
+  const deleted = !live.has(dir) && gone(join(dir, "output")) && gone(join(dir, "worker"));
+  return deleted ? expired : "running";
 }
 
 export function tail(dir: string) {
